@@ -83,7 +83,7 @@ flowchart LR
 2. **Backend Tier (`server/`)**: Separates Express app assembly ([`server/src/app.js`](server/src/app.js)) from server startup ([`server/src/server.js`](server/src/server.js)). Enforces security headers, CORS, JSON body limits (`10kb`), rate limiting, JWT `protect` middleware, input validation, per-user ownership checks, and MongoDB aggregations.
 3. **Database Tier (MongoDB Atlas)**: Stores `users`, `projects`, `tasks`, and `issues` collections defined by Mongoose schemas with references and indexes.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for sequence diagrams and detailed middleware flow.
+See [Architecture Documentation](docs/ARCHITECTURE.txt) for sequence diagrams and detailed middleware flow.
 
 ---
 
@@ -94,14 +94,15 @@ devtrack/
 ├── .gitignore
 ├── README.md
 ├── docs/
-│   ├── API_DOCUMENTATION.md
-│   ├── ARCHITECTURE.md
-│   ├── ASSESSMENT_SUBMISSION.md
-│   ├── CODE0_USAGE.md
-│   ├── DATABASE_DESIGN.md
-│   ├── KNOWN_LIMITATIONS.md
-│   ├── SECURITY.md
-│   ├── TESTING.md
+│   ├── API_DOCUMENTATION.txt
+│   ├── ARCHITECTURE.txt
+│   ├── ASSESSMENT_SUBMISSION.txt
+│   ├── CODE0_USAGE.txt
+│   ├── DATABASE_DESIGN.txt
+│   ├── FINAL_CODE0_ASSESSMENT.txt
+│   ├── KNOWN_LIMITATIONS.txt
+│   ├── SECURITY.txt
+│   ├── TESTING.txt
 │   └── screenshots/
 │       ├── dashboard.png
 │       ├── issues.png
@@ -201,13 +202,13 @@ devtrack/
 | `tasks` | `Task` | `title`, `description`, `project`, `status`, `priority`, `dueDate`, `user` | `project` (`ref: "Project"`, indexed), `user` (`ref: "User"`, indexed) |
 | `issues` | `Issue` | `title`, `description`, `project`, `severity`, `status`, `user` | `project` (`ref: "Project"`, indexed), `user` (`ref: "User"`, indexed) |
 
-Deleting a project cascades via `Task.deleteMany` and `Issue.deleteMany` for that project and user. Full schema tables and ER diagram are available in [`docs/DATABASE_DESIGN.md`](docs/DATABASE_DESIGN.md).
+Deleting a project cascades via `Task.deleteMany` and `Issue.deleteMany` for that project and user. Full schema tables and ER diagram are available in [Database Design](docs/DATABASE_DESIGN.txt).
 
 ---
 
 ## API Overview
 
-All private endpoints require `Authorization: Bearer <token>`. See [`docs/API_DOCUMENTATION.md`](docs/API_DOCUMENTATION.md) for request/response payloads and error codes.
+All private endpoints require authenticated sessions. See [API Documentation](docs/API_DOCUMENTATION.txt) for request/response payloads and error codes.
 
 | Resource | Endpoints | Access |
 | --- | --- | --- |
@@ -226,7 +227,7 @@ All private endpoints require `Authorization: Bearer <token>`. See [`docs/API_DO
 ### Prerequisites
 - [Node.js](https://nodejs.org/) **v20.19.0 or higher** (`v20.19+`, `v22.13+`, or `v24+` recommended for Vite 8, ESLint 10, and Mongoose 9)
 - `npm` (included with Node.js)
-- A [MongoDB Atlas](https://www.mongodb.com/atlas) cluster (or MongoDB connection URI)
+- A [MongoDB Atlas](https://www.mongodb.com/atlas) cluster (with your client IP added under **Network Access → IP Access List**) or a local MongoDB instance
 
 ### 1. Clone the Repository
 
@@ -235,14 +236,14 @@ git clone https://github.com/harshad-bgt/devtrack.git
 cd devtrack
 ```
 
-### 2. Backend Setup
+### 2. Backend Setup (`server/`)
 
 ```bash
 cd server
 npm install
 ```
 
-Create `server/.env` from [`server/.env.example`](server/.env.example):
+Create `server/.env` from [`server/.env.example`](server/.env.example) with your MongoDB connection string and a long random `JWT_SECRET`:
 
 ```env
 PORT=5000
@@ -254,10 +255,14 @@ JWT_SECRET=replace_with_a_long_random_jwt_secret
 # TEST_MONGODB_URI=mongodb+srv://<username>:<password>@<cluster-url>/devtrack_test?retryWrites=true&w=majority
 ```
 
-### 3. Frontend Setup
+> **MongoDB Connection Notes:** Ensure your Atlas database user has read/write permissions on the target database, URL-encode special characters in database passwords, and whitelist your development IP address in MongoDB Atlas Network Access before starting the API server.
+
+### 3. Frontend Setup (`client/`)
+
+Open a new terminal from the repository root:
 
 ```bash
-cd ../client
+cd client
 npm install
 ```
 
@@ -302,7 +307,7 @@ npm run lint
 npm run build
 ```
 
-See [`docs/TESTING.md`](docs/TESTING.md) for the full list of test cases and observed results.
+See [Testing Documentation](docs/TESTING.txt) for the full list of test cases and observed results.
 
 ---
 
@@ -336,17 +341,17 @@ See [`docs/TESTING.md`](docs/TESTING.md) for the full list of test cases and obs
 
 ## Security, Validation & Error Handling
 
-- **Security**: `bcryptjs` password hashing, `jsonwebtoken` with `7d` expiry and `tokenVersion` invalidation, `express-rate-limit` on `/login` and `/register`, `helmet`, strict `cors`, `10kb` JSON payload cap, and per-user `{ _id, user }` MongoDB ownership queries. Details in [`docs/SECURITY.md`](docs/SECURITY.md).
+- **Security**: `bcryptjs` password hashing, `jsonwebtoken` with `7d` expiry and `tokenVersion` invalidation, `express-rate-limit` on `/login` and `/register`, `helmet`, strict `cors`, `10kb` JSON payload cap, and per-user `{ _id, user }` MongoDB ownership queries. Details in [Security Documentation](docs/SECURITY.txt).
 - **Validation & Error Handling**: Shared text/enum/date/ObjectId validators in [`server/src/utils/validators.js`](server/src/utils/validators.js), `escapeRegex` for search filters, `deadline >= startDate` checks, `400` responses for malformed JSON / `ValidationError` / `CastError`, and generic `500` error messages that never expose internal stack traces or database errors.
 
 ---
 
 ## Known Limitations & Future Improvements
 
-- **Known Limitations**: JWTs are stored in `localStorage`; `tokenVersion` invalidates all sessions for a user rather than individual device tokens; rate limiting uses an in-memory store; automated frontend component tests are not configured.
-- **Future Improvements**: `HttpOnly` cookie-based refresh tokens, Redis-backed rate limiting, email password reset, team project sharing with task comments, and expanded frontend/backend test coverage.
+- **Known Limitations**: Refer to [Known Limitations](docs/KNOWN_LIMITATIONS.txt) for implementation scope boundaries and improvement candidates.
+- **Future Improvements**: `HttpOnly` cookie-based authentication, Redis-backed rate limiting, email password reset, pagination, and expanded frontend/backend test coverage.
 
-See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) for the complete breakdown.
+See [Known Limitations](docs/KNOWN_LIMITATIONS.txt) for the complete breakdown.
 
 ---
 
@@ -354,11 +359,12 @@ See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) for the complete br
 
 Prepared for the **Frigga Cloud Software Developer Intern** assessment:
 
-- [`docs/ASSESSMENT_SUBMISSION.md`](docs/ASSESSMENT_SUBMISSION.md) — Evaluator guide, technical decisions, and demo walkthrough
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System architecture and request/aggregation flows
-- [`docs/API_DOCUMENTATION.md`](docs/API_DOCUMENTATION.md) — Complete REST endpoint reference
-- [`docs/DATABASE_DESIGN.md`](docs/DATABASE_DESIGN.md) — MongoDB schemas, relationships, indexes, and cascade rules
-- [`docs/SECURITY.md`](docs/SECURITY.md) — Implemented security controls and limitations
-- [`docs/TESTING.md`](docs/TESTING.md) — Automated test suite, commands, and actual results
-- [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) — Limitations, excluded scope, and roadmap
-- [`docs/CODE0_USAGE.md`](docs/CODE0_USAGE.md) — Code0 AI usage documentation template and verification workflow
+- [Assessment Submission Summary](docs/ASSESSMENT_SUBMISSION.txt) — Evaluator guide, technical decisions, and demo walkthrough
+- [Architecture Documentation](docs/ARCHITECTURE.txt) — System architecture and request/aggregation flows
+- [API Documentation](docs/API_DOCUMENTATION.txt) — Complete REST endpoint reference
+- [Database Design](docs/DATABASE_DESIGN.txt) — MongoDB schemas, relationships, indexes, and cascade rules
+- [Security Documentation](docs/SECURITY.txt) — Implemented security controls and limitations
+- [Testing Documentation](docs/TESTING.txt) — Automated test suite, commands, and actual results
+- [Known Limitations](docs/KNOWN_LIMITATIONS.txt) — Limitations, excluded scope, and roadmap
+- [Code0 Usage Documentation](docs/CODE0_USAGE.txt) — Code0 AI usage documentation and independent verification
+- [Final Code Quality & Security Assessment](docs/FINAL_CODE0_ASSESSMENT.txt) — Comprehensive read-only audit report
