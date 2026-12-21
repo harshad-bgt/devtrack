@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import axios from "axios";
 import {
   ArrowRight,
   Bug,
@@ -9,9 +10,12 @@ import {
   ListTodo,
   Plus,
 } from "lucide-react";
-import api, { getErrorMessage } from "../api/axios";
+import { getErrorMessage } from "../api/axios";
+import { dashboardApi } from "../api/resources";
 import { useAuth } from "../context/AuthContext";
+import AlertBanner from "../components/AlertBanner";
 import Badge from "../components/Badge";
+import LoadingSpinner from "../components/LoadingSpinner";
 import ProjectFormModal from "../components/ProjectFormModal";
 import { formatDate } from "../utils/formatters";
 
@@ -20,23 +24,30 @@ const Dashboard = () => {
   const [dashboard, setDashboard] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
 
-  const reloadDashboard = () => setRefreshKey((prev) => prev + 1);
+  const reloadDashboard = () => {
+    setError("");
+    setLoading(true);
+    setRefreshKey((prev) => prev + 1);
+  };
 
   useEffect(() => {
     let active = true;
-    api
-      .get("/dashboard")
-      .then(({ data }) => {
+    const controller = new AbortController();
+
+    dashboardApi
+      .getStats({ signal: controller.signal })
+      .then((data) => {
         if (active) {
           setError("");
           setDashboard(data);
         }
       })
       .catch((err) => {
-        if (active) {
+        if (active && !axios.isCancel(err)) {
           setError(getErrorMessage(err, "Failed to load dashboard data"));
         }
       })
@@ -46,30 +57,16 @@ const Dashboard = () => {
 
     return () => {
       active = false;
+      controller.abort();
     };
   }, [refreshKey]);
 
   if (loading) {
-    return (
-      <div className="flex min-h-[50vh] items-center justify-center">
-        <div className="h-8 w-8 animate-spin rounded-full border-3 border-indigo-600 border-t-transparent" />
-      </div>
-    );
+    return <LoadingSpinner label="Loading dashboard..." />;
   }
 
   if (error) {
-    return (
-      <div className="rounded-xl border border-rose-200 bg-white p-6 text-center shadow-xs">
-        <p className="text-sm font-medium text-rose-700">{error}</p>
-        <button
-          type="button"
-          onClick={reloadDashboard}
-          className="mt-3 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-        >
-          Retry
-        </button>
-      </div>
-    );
+    return <AlertBanner variant="error" message={error} onRetry={reloadDashboard} />;
   }
 
   const stats = dashboard?.stats || {};
@@ -127,6 +124,12 @@ const Dashboard = () => {
 
   return (
     <div className="space-y-6">
+      <AlertBanner
+        variant="success"
+        message={successMessage}
+        onDismiss={() => setSuccessMessage("")}
+      />
+
       {/* Header */}
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
@@ -406,7 +409,14 @@ const Dashboard = () => {
       <ProjectFormModal
         isOpen={projectModalOpen}
         onClose={() => setProjectModalOpen(false)}
-        onSaved={reloadDashboard}
+        onSaved={(project) => {
+          setSuccessMessage(
+            project?.name
+              ? `Project "${project.name}" created successfully.`
+              : "Project created successfully."
+          );
+          reloadDashboard();
+        }}
       />
     </div>
   );

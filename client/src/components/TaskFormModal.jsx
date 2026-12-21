@@ -1,5 +1,6 @@
 import { useState } from "react";
-import api, { getErrorMessage } from "../api/axios";
+import { getErrorMessage } from "../api/axios";
+import { tasksApi } from "../api/resources";
 import { PRIORITIES, TASK_STATUSES, toDateInputValue } from "../utils/formatters";
 import Modal from "./Modal";
 
@@ -59,11 +60,11 @@ const TaskFormContent = ({
         dueDate: formData.dueDate || null,
       };
 
-      const { data } = isEdit
-        ? await api.put(`/tasks/${initialData._id}`, payload)
-        : await api.post("/tasks", payload);
+      const data = isEdit
+        ? await tasksApi.update(initialData._id, payload)
+        : await tasksApi.create(payload);
 
-      onSaved(data.task);
+      onSaved(data.task, isEdit ? "updated" : "created");
       onClose();
     } catch (err) {
       setError(getErrorMessage(err, "Failed to save task"));

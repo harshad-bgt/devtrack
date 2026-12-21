@@ -22,7 +22,6 @@ const taskSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "Project",
       required: true,
-      index: true,
     },
     status: {
       type: String,
@@ -42,13 +41,17 @@ const taskSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
-      index: true,
     },
   },
   {
     timestamps: true,
   }
 );
+
+taskSchema.index({ user: 1, createdAt: -1 });
+taskSchema.index({ user: 1, project: 1, status: 1, createdAt: -1 });
+taskSchema.index({ user: 1, status: 1, priority: 1, createdAt: -1 });
+taskSchema.index({ user: 1, priority: 1, createdAt: -1 });
 
 const Task = mongoose.model("Task", taskSchema);
 

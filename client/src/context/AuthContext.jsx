@@ -1,28 +1,32 @@
 import { createContext, useContext, useEffect, useState } from "react";
-import api, { TOKEN_STORAGE_KEY } from "../api/axios";
+import api, { clearCsrfToken, ensureCsrfToken, setCsrfToken } from "../api/axios";
 
 const AuthContext = createContext(null);
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(() =>
-    Boolean(localStorage.getItem(TOKEN_STORAGE_KEY))
-  );
+  const [loading, setLoading] = useState(true);
+  const [sessionMessage, setSessionMessage] = useState("");
 
   useEffect(() => {
     let active = true;
-    const token = localStorage.getItem(TOKEN_STORAGE_KEY);
-    if (!token) {
-      return undefined;
+
+    // Clean up legacy localStorage token if present from earlier builds
+    try {
+      localStorage.removeItem("devtrack_token");
+    } catch {
+      // Ignore storage access errors in restricted browser contexts
     }
 
     api
       .get("/auth/me")
       .then(({ data }) => {
-        if (active) setUser(data.user);
+        if (active) {
+          setUser(data.user);
+          ensureCsrfToken().catch(() => {});
+        }
       })
       .catch(() => {
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
         if (active) setUser(null);
       })
       .finally(() => {
@@ -36,8 +40,10 @@ export const AuthProvider = ({ children }) => {
 
   useEffect(() => {
     const handleUnauthorized = () => {
+      clearCsrfToken();
       setUser(null);
       setLoading(false);
+      setSessionMessage("Your session has expired. Please sign in again.");
     };
 
     window.addEventListener("devtrack:unauthorized", handleUnauthorized);
@@ -45,16 +51,24 @@ export const AuthProvider = ({ children }) => {
       window.removeEventListener("devtrack:unauthorized", handleUnauthorized);
   }, []);
 
+  const clearSessionMessage = () => setSessionMessage("");
+
   const login = async (credentials) => {
     const { data } = await api.post("/auth/login", credentials);
-    localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+    if (data.csrfToken) {
+      setCsrfToken(data.csrfToken);
+    }
+    setSessionMessage("");
     setUser(data.user);
     return data;
   };
 
   const register = async (payload) => {
     const { data } = await api.post("/auth/register", payload);
-    localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+    if (data.csrfToken) {
+      setCsrfToken(data.csrfToken);
+    }
+    setSessionMessage("");
     setUser(data.user);
     return data;
   };
@@ -63,9 +77,10 @@ export const AuthProvider = ({ children }) => {
     try {
       await api.post("/auth/logout");
     } catch {
-      // Always clear local session even if the token is already expired or offline
+      // Always clear client session state even if cookie expired or offline
     } finally {
-      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      clearCsrfToken();
+      setSessionMessage("");
       setUser(null);
     }
   };
@@ -81,8 +96,8 @@ export const AuthProvider = ({ children }) => {
       currentPassword,
       newPassword,
     });
-    if (data.token) {
-      localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+    if (data.csrfToken) {
+      setCsrfToken(data.csrfToken);
     }
     return data;
   };
@@ -92,6 +107,8 @@ export const AuthProvider = ({ children }) => {
       value={{
         user,
         loading,
+        sessionMessage,
+        clearSessionMessage,
         isAuthenticated: Boolean(user),
         login,
         register,

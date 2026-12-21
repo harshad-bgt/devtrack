@@ -1,5 +1,6 @@
 import { useState } from "react";
-import api, { getErrorMessage } from "../api/axios";
+import { getErrorMessage } from "../api/axios";
+import { projectsApi } from "../api/resources";
 import { PRIORITIES, PROJECT_STATUSES, toDateInputValue } from "../utils/formatters";
 import Modal from "./Modal";
 
@@ -51,11 +52,11 @@ const ProjectFormContent = ({ initialData, onClose, onSaved }) => {
         priority: formData.priority,
       };
 
-      const { data } = isEdit
-        ? await api.put(`/projects/${initialData._id}`, payload)
-        : await api.post("/projects", payload);
+      const data = isEdit
+        ? await projectsApi.update(initialData._id, payload)
+        : await projectsApi.create(payload);
 
-      onSaved(data.project);
+      onSaved(data.project, isEdit ? "updated" : "created");
       onClose();
     } catch (err) {
       setError(getErrorMessage(err, "Failed to save project"));

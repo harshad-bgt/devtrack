@@ -1,33 +1,31 @@
 DevTrack Known Limitations & Roadmap
 ================================================================================
 
-This document separates current implementation limitations, features intentionally excluded for assessment scope, and recommended future improvements.
+This document separates current implementation limitations, features intentionally excluded for scope focus, and recommended future improvements.
 
 1. Current Limitations
 --------------------------------------------------------------------------------
 
-- Token Storage in localStorage: JWTs are persisted in browser localStorage (devtrack_token) for straightforward SPA integration. While convenient, localStorage can be read by JavaScript if an XSS vulnerability were introduced, whereas HttpOnly cookies cannot be accessed via client scripts.
-- Account-Wide tokenVersion Invalidation: Because tokenVersion is stored as a single integer on each User document, logging out or changing a password invalidates all active tokens for that user across all tabs/devices rather than tracking individual device sessions.
-- In-Memory Rate Limiter: authLimiter (express-rate-limit in server/src/routes/authRoutes.js) uses the default in-memory store. Counters reset when the Node process restarts and are not shared across multiple server replicas.
-- Single-User Profile Avatar: User.avatar is defined in the schema (default: "") and returned in user payloads, but no file upload or avatar editing UI is implemented; the UI displays user initials instead.
-- Automated Test Scope: server/tests/api.test.js covers 11 backend integration scenarios (health, auth, project/task/issue CRUD, dashboard, ownership isolation, cascade delete, logout invalidation). Profile update (PUT /api/auth/profile), password change (PUT /api/auth/password), rate-limit 429 responses, and automated frontend component unit tests (e.g., Vitest / React Testing Library) are not yet automated.
-- Desktop Screenshots Only: docs/screenshots/ captures the 6 core routes at 1280x800 desktop resolution; mobile drawer screenshots are not stored in the repository.
+- Account-Wide tokenVersion Invalidation: tokenVersion is stored per User document rather than per device/session token, so logging out or changing a password invalidates active cookies across all browsers/devices simultaneously.
+- In-Memory Rate Limiter: authLimiter, passwordLimiter, and apiLimiter use express-rate-limit's default MemoryStore. Counters reset on server restart and are not shared across multiple horizontal backend instances.
+- Unpaginated Nested Project Details Arrays: While GET /api/projects, GET /api/tasks, and GET /api/issues support full pagination and sorting, GET /api/projects/:id loads all tasks and issues for that single project in one response.
+- Account Recovery & Verification: Email verification, forgot-password email links, and multi-factor authentication (MFA) are not implemented.
+- Profile Avatar Upload: User.avatar exists in the schema (default: "") and API payloads, while the UI displays user initials rather than binary image uploads.
 
 2. Deliberately Excluded Features
 --------------------------------------------------------------------------------
 
-To keep DevTrack focused, readable, and free of unnecessary complexity for an internship assessment:
+To keep DevTrack focused, readable, and free of unnecessary complexity:
 
 - Team collaboration, shared project memberships, and role-based access control (RBAC)
 - Real-time updates via WebSockets, live chat, or presence indicators
-- Email verification, SMTP password-reset links, and OAuth social logins
 - Payment or subscription billing systems
 - Redux or heavy third-party component/charting libraries
 
 3. Future Improvements
 --------------------------------------------------------------------------------
 
-- Cookie-Based Refresh Tokens: Store short-lived access tokens in memory and refresh tokens in HttpOnly, Secure, SameSite cookies with per-session revocation records.
-- Redis Rate-Limit Store: Back express-rate-limit with Redis for multi-instance production deployments.
-- Expanded Automated Testing: Add backend tests for profile/password updates and rate-limit responses, plus React component tests using Vitest and React Testing Library.
-- Collaboration & Reporting: Support project member invitations, task comments, overdue due-date reminders, and CSV/JSON project exports.
+- Shared Redis Rate-Limit Store: Attach rate-limit-redis when deploying horizontally scaled backend instances.
+- Per-Session Refresh Tokens: Support selective single-device logout and session management screens.
+- Transactional Email Flows: Add email verification and signed password-reset workflows.
+- Nested Pagination & Collaboration: Paginate GET /api/projects/:id tasks/issues for very large projects and support optional team member assignments, comments, and CI Playwright runs.

@@ -100,7 +100,7 @@ B. projects (Project — ../server/src/models/Project.js)
 |                      |          |                        | deadline >= startDate when both exist.           |
 | status               | String   | Default "Planning"     | Enum: "Planning", "Active", "Completed".         |
 | priority             | String   | Default "Medium"       | Enum: "Low", "Medium", "High".                   |
-| user                 | ObjectId | Required               | ref: "User", index: true. Owner reference.       |
+| user                 | ObjectId | Required               | ref: "User". Leftmost prefix of compound indexes.|
 | createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
 +----------------------+----------+------------------------+--------------------------------------------------+
 
@@ -113,12 +113,11 @@ C. tasks (Task — ../server/src/models/Task.js)
 | _id                  | ObjectId | Auto-generated         | Primary key.                                     |
 | title                | String   | Required               | trim: true, minlength: 2, maxlength: 150.        |
 | description          | String   | Default ""             | trim: true, maxlength: 1000.                     |
-| project              | ObjectId | Required               | ref: "Project", index: true. Must belong to the  |
-|                      |          |                        | same user.                                       |
+| project              | ObjectId | Required               | ref: "Project". Indexed in {user, project, ...}. |
 | status               | String   | Default "Todo"         | Enum: "Todo", "In Progress", "Done".             |
 | priority             | String   | Default "Medium"       | Enum: "Low", "Medium", "High".                   |
 | dueDate              | Date     | Default null           | Optional task due date.                          |
-| user                 | ObjectId | Required               | ref: "User", index: true. Owner reference.       |
+| user                 | ObjectId | Required               | ref: "User". Leftmost prefix of compound indexes.|
 | createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
 +----------------------+----------+------------------------+--------------------------------------------------+
 
@@ -131,56 +130,64 @@ D. issues (Issue — ../server/src/models/Issue.js)
 | _id                  | ObjectId | Auto-generated         | Primary key.                                     |
 | title                | String   | Required               | trim: true, minlength: 2, maxlength: 150.        |
 | description          | String   | Default ""             | trim: true, maxlength: 1500.                     |
-| project              | ObjectId | Required               | ref: "Project", index: true. Must belong to the  |
-|                      |          |                        | same user.                                       |
+| project              | ObjectId | Required               | ref: "Project". Indexed in {user, project, ...}. |
 | severity             | String   | Default "Medium"       | Enum: "Low", "Medium", "High", "Critical".       |
 | status               | String   | Default "Open"         | Enum: "Open", "In Progress", "Resolved".         |
-| user                 | ObjectId | Required               | ref: "User", index: true. Owner reference.       |
+| user                 | ObjectId | Required               | ref: "User". Leftmost prefix of compound indexes.|
 | createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
 +----------------------+----------+------------------------+--------------------------------------------------+
 
-3. Indexes
+3. Compound Indexes
 --------------------------------------------------------------------------------
 
-+------------+-----------------------+------------------------------------------------------------------+
-| Collection | Indexed Field(s)      | Purpose                                                          |
-+------------+-----------------------+------------------------------------------------------------------+
-| users      | _id (default),        | Fast login lookup and database-level duplicate email prevention  |
-|            | email (unique: true)  | (handled with HTTP 409 on Mongo error code 11000).               |
-+------------+-----------------------+------------------------------------------------------------------+
-| projects   | _id (default), user   | Efficient filtering and dashboard aggregation per user.          |
-+------------+-----------------------+------------------------------------------------------------------+
-| tasks      | _id (default),        | Fast user task lists, project-details task lookups, and          |
-|            | user, project         | Task.aggregate completion counts.                                |
-+------------+-----------------------+------------------------------------------------------------------+
-| issues     | _id (default),        | Fast user issue lists, project-details issue lookups, and        |
-|            | user, project         | Issue.aggregate open-issue counts.                               |
-+------------+-----------------------+------------------------------------------------------------------+
+All resource indexes place user: 1 as the leftmost prefix to keep single-user queries isolated without duplicate standalone indexes:
+
++------------+------------------------------------------+------------------------------------------------------+
+| Collection | Indexed Fields                           | Query Pattern Served                                 |
++------------+------------------------------------------+------------------------------------------------------+
+| users      | _id (default), email (unique: true)      | Fast login lookup and DB-level unique email          |
+|            |                                          | enforcement (409 on Mongo error code 11000).         |
++------------+------------------------------------------+------------------------------------------------------+
+| projects   | { user: 1, createdAt: -1 }               | Unfiltered paginated lists, dashboard recent items,  |
+|            |                                          | and $match: { user }.                                |
+|            | { user: 1, status: 1, createdAt: -1 }    | Status-filtered lists & dashboard status counts.     |
+|            | { user: 1, priority: 1, createdAt: -1 }  | Priority-filtered project lists.                     |
+|            | { user: 1, status: 1, priority: 1,       | Combined status + priority project queries.          |
+|            |   createdAt: -1 }                        |                                                      |
++------------+------------------------------------------+------------------------------------------------------+
+| tasks      | { user: 1, createdAt: -1 }               | Default paginated task list and dashboard recents.   |
+|            | { user: 1, project: 1, status: 1,        | Project Details task queries, ?project= filters,     |
+|            |   createdAt: -1 }                        | and attachProjectMetrics $group counts.              |
+|            | { user: 1, status: 1, priority: 1,       | Dashboard status aggregation and combined task       |
+|            |   createdAt: -1 }                        | status/priority filtering.                           |
+|            | { user: 1, priority: 1, createdAt: -1 }  | Priority-only task filtering.                        |
++------------+------------------------------------------+------------------------------------------------------+
+| issues     | { user: 1, createdAt: -1 }               | Default paginated issue list and dashboard recents.  |
+|            | { user: 1, project: 1, status: 1,        | Project Details issue queries, ?project= filters,    |
+|            |   createdAt: -1 }                        | and attachProjectMetrics open-issue counts.          |
+|            | { user: 1, status: 1, severity: 1,       | Dashboard status aggregation and combined            |
+|            |   createdAt: -1 }                        | status/severity filtering.                           |
+|            | { user: 1, severity: 1, createdAt: -1 }  | Severity-only issue filtering.                       |
++------------+------------------------------------------+------------------------------------------------------+
 
 4. Validation Rules
 --------------------------------------------------------------------------------
 
-Validation happens in two layers:
-1. Controller & Helper Validation (../server/src/utils/validators.js and controllers):
-   - validateTextField: ensures strings, trims whitespace, checks required, min, and max lengths.
-   - validateEnumField: verifies status, priority, and severity values against schema enum arrays.
-   - parseOptionalDate: converts "" or null to null and rejects malformed date strings (Number.isNaN(parsed.getTime())).
-   - verifyOwnedProject: verifies ObjectId validity and confirms the target project belongs to req.user._id.
-   - Project timeline rule: rejects updates or creations where deadline < startDate.
-   - Auth rules (authController.js): enforces password length 8–128 characters for registration and password changes, and validates email syntax before querying or creating.
-2. Mongoose Schema Validation: Enforces required, minlength, maxlength, enum, and unique constraints as a second line of defense at the ODM layer.
+Validation happens across three coordinated layers:
+1. Request Sanitization (../server/src/middleware/sanitizeMiddleware.js): Rejects keys beginning with $ or containing . or prototype-pollution identifiers across body, query, and params.
+2. Controller & Helper Validation (../server/src/utils/validators.js and controllers):
+   - validateTextField: enforces strings, trims whitespace, checks required, min, and max lengths.
+   - validateEnumField: verifies status, priority, severity, and list filter values against schema enum arrays.
+   - parseOptionalDate: converts "" or null to null, validates YYYY-MM-DD calendar accuracy strictly to prevent JS Date rollover (e.g. 2026-02-30), and rejects invalid date strings.
+   - parsePaginationAndSort: validates positive integer page and limit (max 100), allowlisted sortBy fields, and asc/desc sortOrder with deterministic _id tie-breaker sorting.
+   - verifyOwnedProject: confirms ObjectId validity and project ownership.
+   - Project timeline rule: rejects creations or updates where deadline < startDate.
+   - Auth rules (authController.js): enforces 8–128 char passwords, email regex syntax, and prohibits setting newPassword === currentPassword.
+3. Mongoose Schema Validation: Enforces required, minlength, maxlength, enum, and unique constraints at the ODM layer.
 
-5. Ownership Rules & Cascade Deletion Behaviour
+5. Ownership Rules & Transactional Cascade Deletion
 --------------------------------------------------------------------------------
 
-- User Ownership: Every Project, Task, and Issue stores user: ObjectId. All read, update, status-patch, and delete queries include user: req.user._id in the MongoDB filter so users can never view or modify another user's records.
-- Project Ownership on Task/Issue Mutations: Creating a task or issue—or moving one to a different project via PUT—must pass verifyOwnedProject(project, req.user._id) so a user cannot link their task or issue to another user's project.
-- Cascade Deletion: In deleteProject (../server/src/controllers/projectController.js), once Project.findOneAndDelete({ _id: id, user: req.user._id }) deletes the project, the controller executes:
-
-  Code (js):
-    await Promise.all([
-      Task.deleteMany({ project: project._id, user: req.user._id }),
-      Issue.deleteMany({ project: project._id, user: req.user._id }),
-    ]);
-
-  This prevents orphaned tasks or issues from remaining in MongoDB or skewing dashboard statistics.
+- User Ownership: Every Project, Task, and Issue stores user: ObjectId. All queries include user: req.user._id directly.
+- Project Ownership on Task/Issue Mutations: Task and issue creations or project reassignments enforce verifyOwnedProject(project, req.user._id).
+- Atomic Cascade Deletion: In deleteProject (../server/src/controllers/projectController.js), deletion executes inside a Mongoose ClientSession transaction (session.withTransaction) deleting the project along with its Task and Issue documents atomically on MongoDB Atlas replica sets, with automatic sequential fallback if running against a standalone local MongoDB instance.

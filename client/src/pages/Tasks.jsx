@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import axios from "axios";
 import {
   CheckSquare,
   Pencil,
@@ -7,21 +8,39 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import api, { getErrorMessage } from "../api/axios";
+import { getErrorMessage } from "../api/axios";
+import { projectsApi, tasksApi } from "../api/resources";
+import AlertBanner from "../components/AlertBanner";
 import ConfirmModal from "../components/ConfirmModal";
+import LoadingSpinner from "../components/LoadingSpinner";
+import Pagination from "../components/Pagination";
 import TaskFormModal from "../components/TaskFormModal";
 import { PRIORITIES, TASK_STATUSES, formatDate } from "../utils/formatters";
 
+const TASKS_PAGE_SIZE = 10;
+const TASK_SORT_OPTIONS = [
+  { value: "createdAt:desc", label: "Newest first" },
+  { value: "createdAt:asc", label: "Oldest first" },
+  { value: "dueDate:asc", label: "Due date (soonest)" },
+  { value: "dueDate:desc", label: "Due date (latest)" },
+  { value: "title:asc", label: "Title (A–Z)" },
+];
+
 const Tasks = () => {
   const [tasks, setTasks] = useState([]);
+  const [pagination, setPagination] = useState(null);
   const [projects, setProjects] = useState([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
 
   const [search, setSearch] = useState("");
   const [projectFilter, setProjectFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [priorityFilter, setPriorityFilter] = useState("");
+  const [sortOption, setSortOption] = useState("createdAt:desc");
+  const [page, setPage] = useState(1);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState(null);
@@ -34,36 +53,54 @@ const Tasks = () => {
 
   useEffect(() => {
     let active = true;
-    api
-      .get("/projects")
-      .then(({ data }) => {
+    const controller = new AbortController();
+
+    projectsApi
+      .list(
+        { limit: 100, sortBy: "name", sortOrder: "asc" },
+        { signal: controller.signal }
+      )
+      .then((data) => {
         if (active) setProjects(data.projects || []);
       })
       .catch(() => {
         // Project filter list is optional if tasks request also reports an error
+      })
+      .finally(() => {
+        if (active) setProjectsLoaded(true);
       });
+
     return () => {
       active = false;
+      controller.abort();
     };
   }, []);
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const params = {};
+        const [sortBy, sortOrder] = sortOption.split(":");
+        const params = {
+          page,
+          limit: TASKS_PAGE_SIZE,
+          sortBy,
+          sortOrder,
+        };
         if (search.trim()) params.search = search.trim();
         if (projectFilter) params.project = projectFilter;
         if (statusFilter) params.status = statusFilter;
         if (priorityFilter) params.priority = priorityFilter;
 
-        const { data } = await api.get("/tasks", { params });
+        const data = await tasksApi.list(params, { signal: controller.signal });
         if (active) {
           setError("");
           setTasks(data.tasks || []);
+          setPagination(data.pagination || null);
         }
       } catch (err) {
-        if (active) {
+        if (active && !axios.isCancel(err)) {
           setError(getErrorMessage(err, "Failed to load tasks"));
         }
       } finally {
@@ -74,16 +111,18 @@ const Tasks = () => {
     return () => {
       active = false;
       clearTimeout(timer);
+      controller.abort();
     };
-  }, [search, projectFilter, statusFilter, priorityFilter, refreshKey]);
+  }, [search, projectFilter, statusFilter, priorityFilter, sortOption, page, refreshKey]);
 
   const handleStatusChange = async (taskId, status) => {
     setUpdatingId(taskId);
     try {
-      const { data } = await api.patch(`/tasks/${taskId}/status`, { status });
+      const data = await tasksApi.updateStatus(taskId, status);
       setTasks((prev) =>
         prev.map((task) => (task._id === taskId ? data.task : task))
       );
+      setSuccessMessage(`Task marked as "${status}".`);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to update task status"));
     } finally {
@@ -94,10 +133,11 @@ const Tasks = () => {
   const handlePriorityChange = async (taskId, priority) => {
     setUpdatingId(taskId);
     try {
-      const { data } = await api.put(`/tasks/${taskId}`, { priority });
+      const data = await tasksApi.update(taskId, { priority });
       setTasks((prev) =>
         prev.map((task) => (task._id === taskId ? data.task : task))
       );
+      setSuccessMessage(`Task priority updated to "${priority}".`);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to update task priority"));
     } finally {
@@ -109,9 +149,15 @@ const Tasks = () => {
     if (!deletingTask) return;
     setDeleteLoading(true);
     try {
-      await api.delete(`/tasks/${deletingTask._id}`);
-      setTasks((prev) => prev.filter((t) => t._id !== deletingTask._id));
+      const deletedTitle = deletingTask.title;
+      await tasksApi.remove(deletingTask._id);
       setDeletingTask(null);
+      setSuccessMessage(`Task "${deletedTitle}" deleted successfully.`);
+      if (tasks.length === 1 && page > 1) {
+        setPage((prev) => prev - 1);
+      } else {
+        reloadTasks();
+      }
     } catch (err) {
       setError(getErrorMessage(err, "Failed to delete task"));
       setDeletingTask(null);
@@ -126,9 +172,15 @@ const Tasks = () => {
 
   return (
     <div className="space-y-6">
+      <AlertBanner
+        variant="success"
+        message={successMessage}
+        onDismiss={() => setSuccessMessage("")}
+      />
+
       {/* Search & Filter Bar */}
       <div className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-xs xl:flex-row xl:items-center xl:justify-between">
-        <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
@@ -136,7 +188,10 @@ const Tasks = () => {
               name="search"
               type="text"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               placeholder="Search tasks..."
               aria-label="Search tasks"
               className="w-full rounded-lg border border-slate-300 py-2 pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
@@ -147,7 +202,10 @@ const Tasks = () => {
             id="task-project-filter"
             name="project"
             value={projectFilter}
-            onChange={(e) => setProjectFilter(e.target.value)}
+            onChange={(e) => {
+              setProjectFilter(e.target.value);
+              setPage(1);
+            }}
             aria-label="Filter by project"
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
           >
@@ -163,7 +221,10 @@ const Tasks = () => {
             id="task-status-filter"
             name="status"
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => {
+              setStatusFilter(e.target.value);
+              setPage(1);
+            }}
             aria-label="Filter by status"
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
           >
@@ -179,7 +240,10 @@ const Tasks = () => {
             id="task-priority-filter"
             name="priority"
             value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value)}
+            onChange={(e) => {
+              setPriorityFilter(e.target.value);
+              setPage(1);
+            }}
             aria-label="Filter by priority"
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
           >
@@ -190,9 +254,27 @@ const Tasks = () => {
               </option>
             ))}
           </select>
+
+          <select
+            id="task-sort-filter"
+            name="sort"
+            value={sortOption}
+            onChange={(e) => {
+              setSortOption(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Sort tasks"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
+          >
+            {TASK_SORT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           {hasFilters && (
             <button
               type="button"
@@ -201,6 +283,7 @@ const Tasks = () => {
                 setProjectFilter("");
                 setStatusFilter("");
                 setPriorityFilter("");
+                setPage(1);
               }}
               className="rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50"
             >
@@ -222,7 +305,7 @@ const Tasks = () => {
         </div>
       </div>
 
-      {!loading && projects.length === 0 && (
+      {!loading && projectsLoaded && projects.length === 0 && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
           Create a project first before adding tasks.{" "}
           <Link to="/projects" className="font-semibold underline">
@@ -231,16 +314,15 @@ const Tasks = () => {
         </div>
       )}
 
-      {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-          {error}
-        </div>
-      )}
+      <AlertBanner
+        variant="error"
+        message={error}
+        onRetry={reloadTasks}
+        onDismiss={() => setError("")}
+      />
 
       {loading ? (
-        <div className="flex min-h-[40vh] items-center justify-center">
-          <div className="h-8 w-8 animate-spin rounded-full border-3 border-indigo-600 border-t-transparent" />
-        </div>
+        <LoadingSpinner label="Loading tasks..." />
       ) : tasks.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-14 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-indigo-50 text-indigo-600">
@@ -455,13 +537,24 @@ const Tasks = () => {
               </div>
             ))}
           </div>
+
+          <Pagination
+            pagination={pagination}
+            onPageChange={setPage}
+            loading={loading}
+          />
         </>
       )}
 
       <TaskFormModal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
-        onSaved={reloadTasks}
+        onSaved={(task, action) => {
+          setSuccessMessage(
+            `Task "${task?.title || ""}" ${action === "updated" ? "updated" : "created"} successfully.`
+          );
+          reloadTasks();
+        }}
         projects={projects}
         initialData={editingTask}
       />

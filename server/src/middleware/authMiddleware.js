@@ -1,23 +1,16 @@
 import jwt from "jsonwebtoken";
 import User from "../models/User.js";
+import { extractAuthToken } from "../utils/cookies.js";
+import { isValidObjectId } from "../utils/validators.js";
 
 const protect = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
-
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required. Please log in.",
-      });
-    }
-
-    const token = authHeader.split(" ")[1];
+    const token = extractAuthToken(req);
 
     if (!token) {
       return res.status(401).json({
         success: false,
-        message: "Invalid authorization header.",
+        message: "Authentication required. Please log in.",
       });
     }
 
@@ -29,6 +22,13 @@ const protect = async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    if (!decoded || typeof decoded.userId !== "string" || !isValidObjectId(decoded.userId)) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid or expired token.",
+      });
+    }
 
     const user = await User.findById(decoded.userId).select("-password");
 
@@ -48,11 +48,12 @@ const protect = async (req, res, next) => {
     }
 
     req.user = user;
-    next();
+    return next();
   } catch (error) {
     if (
       error.name === "TokenExpiredError" ||
-      error.name === "JsonWebTokenError"
+      error.name === "JsonWebTokenError" ||
+      error.name === "NotBeforeError"
     ) {
       return res.status(401).json({
         success: false,

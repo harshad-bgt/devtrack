@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
+import axios from "axios";
 import {
   ArrowLeft,
   Bug,
@@ -9,10 +10,13 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import api, { getErrorMessage } from "../api/axios";
+import { getErrorMessage } from "../api/axios";
+import { issuesApi, projectsApi, tasksApi } from "../api/resources";
+import AlertBanner from "../components/AlertBanner";
 import Badge from "../components/Badge";
 import ConfirmModal from "../components/ConfirmModal";
 import IssueFormModal from "../components/IssueFormModal";
+import LoadingSpinner from "../components/LoadingSpinner";
 import ProjectFormModal from "../components/ProjectFormModal";
 import TaskFormModal from "../components/TaskFormModal";
 import { ISSUE_STATUSES, TASK_STATUSES, formatDate } from "../utils/formatters";
@@ -26,6 +30,7 @@ const ProjectDetails = () => {
   const [issues, setIssues] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
 
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [deleteProjectOpen, setDeleteProjectOpen] = useState(false);
@@ -47,9 +52,11 @@ const ProjectDetails = () => {
 
   useEffect(() => {
     let active = true;
-    api
-      .get(`/projects/${id}`)
-      .then(({ data }) => {
+    const controller = new AbortController();
+
+    projectsApi
+      .getById(id, { signal: controller.signal })
+      .then((data) => {
         if (active) {
           setError("");
           setProject(data.project);
@@ -58,7 +65,7 @@ const ProjectDetails = () => {
         }
       })
       .catch((err) => {
-        if (active) {
+        if (active && !axios.isCancel(err)) {
           setError(getErrorMessage(err, "Failed to load project details"));
         }
       })
@@ -68,16 +75,18 @@ const ProjectDetails = () => {
 
     return () => {
       active = false;
+      controller.abort();
     };
   }, [id, refreshKey]);
 
   const handleTaskStatusChange = async (taskId, status) => {
     setUpdatingId(taskId);
     try {
-      const { data } = await api.patch(`/tasks/${taskId}/status`, { status });
+      const data = await tasksApi.updateStatus(taskId, status);
       setTasks((prev) =>
         prev.map((item) => (item._id === taskId ? data.task : item))
       );
+      setSuccessMessage(`Task status updated to "${status}".`);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to update task status"));
     } finally {
@@ -88,10 +97,11 @@ const ProjectDetails = () => {
   const handleIssueStatusChange = async (issueId, status) => {
     setUpdatingId(issueId);
     try {
-      const { data } = await api.patch(`/issues/${issueId}/status`, { status });
+      const data = await issuesApi.updateStatus(issueId, status);
       setIssues((prev) =>
         prev.map((item) => (item._id === issueId ? data.issue : item))
       );
+      setSuccessMessage(`Issue status updated to "${status}".`);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to update issue status"));
     } finally {
@@ -102,7 +112,7 @@ const ProjectDetails = () => {
   const handleDeleteProject = async () => {
     setDeleteProjectLoading(true);
     try {
-      await api.delete(`/projects/${id}`);
+      await projectsApi.remove(id);
       navigate("/projects", { replace: true });
     } catch (err) {
       setError(getErrorMessage(err, "Failed to delete project"));
@@ -115,9 +125,11 @@ const ProjectDetails = () => {
     if (!deletingTask) return;
     setItemDeleteLoading(true);
     try {
-      await api.delete(`/tasks/${deletingTask._id}`);
+      const deletedTitle = deletingTask.title;
+      await tasksApi.remove(deletingTask._id);
       setTasks((prev) => prev.filter((item) => item._id !== deletingTask._id));
       setDeletingTask(null);
+      setSuccessMessage(`Task "${deletedTitle}" deleted.`);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to delete task"));
       setDeletingTask(null);
@@ -130,11 +142,13 @@ const ProjectDetails = () => {
     if (!deletingIssue) return;
     setItemDeleteLoading(true);
     try {
-      await api.delete(`/issues/${deletingIssue._id}`);
+      const deletedTitle = deletingIssue.title;
+      await issuesApi.remove(deletingIssue._id);
       setIssues((prev) =>
         prev.filter((item) => item._id !== deletingIssue._id)
       );
       setDeletingIssue(null);
+      setSuccessMessage(`Issue "${deletedTitle}" deleted.`);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to delete issue"));
       setDeletingIssue(null);
@@ -144,20 +158,16 @@ const ProjectDetails = () => {
   };
 
   if (loading) {
-    return (
-      <div className="flex min-h-[50vh] items-center justify-center">
-        <div className="h-8 w-8 animate-spin rounded-full border-3 border-indigo-600 border-t-transparent" />
-      </div>
-    );
+    return <LoadingSpinner label="Loading project details..." />;
   }
 
   if (error && !project) {
     return (
-      <div className="rounded-xl border border-rose-200 bg-white p-6 text-center shadow-xs">
-        <p className="text-sm font-medium text-rose-700">{error}</p>
+      <div className="space-y-4">
+        <AlertBanner variant="error" message={error} onRetry={reloadDetails} />
         <Link
           to="/projects"
-          className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
         >
           <ArrowLeft className="h-4 w-4" />
           <span>Back to Projects</span>
@@ -184,11 +194,16 @@ const ProjectDetails = () => {
         </Link>
       </div>
 
-      {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-          {error}
-        </div>
-      )}
+      <AlertBanner
+        variant="success"
+        message={successMessage}
+        onDismiss={() => setSuccessMessage("")}
+      />
+      <AlertBanner
+        variant="error"
+        message={error}
+        onDismiss={() => setError("")}
+      />
 
       {/* Project Overview Card */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
@@ -463,14 +478,22 @@ const ProjectDetails = () => {
       <ProjectFormModal
         isOpen={projectModalOpen}
         onClose={() => setProjectModalOpen(false)}
-        onSaved={reloadDetails}
+        onSaved={() => {
+          setSuccessMessage("Project details updated successfully.");
+          reloadDetails();
+        }}
         initialData={project}
       />
 
       <TaskFormModal
         isOpen={taskModalOpen}
         onClose={() => setTaskModalOpen(false)}
-        onSaved={reloadDetails}
+        onSaved={(task, action) => {
+          setSuccessMessage(
+            `Task "${task?.title || ""}" ${action === "updated" ? "updated" : "created"} successfully.`
+          );
+          reloadDetails();
+        }}
         projects={[project]}
         initialData={editingTask}
         defaultProjectId={project._id}
@@ -479,7 +502,12 @@ const ProjectDetails = () => {
       <IssueFormModal
         isOpen={issueModalOpen}
         onClose={() => setIssueModalOpen(false)}
-        onSaved={reloadDetails}
+        onSaved={(issue, action) => {
+          setSuccessMessage(
+            `Issue "${issue?.title || ""}" ${action === "updated" ? "updated" : "reported"} successfully.`
+          );
+          reloadDetails();
+        }}
         projects={[project]}
         initialData={editingIssue}
         defaultProjectId={project._id}

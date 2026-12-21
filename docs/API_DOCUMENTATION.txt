@@ -1,11 +1,12 @@
 DevTrack API Documentation
 ================================================================================
 
-This document details every implemented HTTP endpoint in server/src/app.js and server/src/routes/. All request bodies, query parameters, status codes, and response structures reflect the actual controller implementations.
+This document details every implemented HTTP endpoint in server/src/app.js and server/src/routes/.
 
 - Base URL (Local Development): http://localhost:5000
 - Content Type: application/json (JSON body limit: 10kb)
-- Authentication Header (Private Endpoints): Authorization: Bearer <jwt_token>
+- Authentication: HttpOnly cookie devtrack_token (or optional Authorization: Bearer <jwt_token> header)
+- CSRF Header (Required for state-changing cookie requests): X-CSRF-Token matching devtrack_csrf cookie (obtained via GET /api/auth/csrf-token or auth responses)
 - Standard Error Format: { "success": false, "message": "<reason>" }
 
 1. System & Health Endpoints
@@ -24,7 +25,7 @@ GET / — API Welcome
 
 GET /api/health — Health & Database Status
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- Access: Public
+- Access: Public (excluded from apiLimiter)
 - Response (200 OK):
 
   Code (json):
@@ -36,76 +37,80 @@ GET /api/health — Health & Database Status
 
   Note: database is "connected" when mongoose.connection.readyState === 1, otherwise "disconnected".
 
-2. Authentication & Profile (/api/auth)
+2. Authentication, CSRF & Profile (/api/auth)
 --------------------------------------------------------------------------------
 
-Rate limiting (25 requests per 15 minutes per IP) is applied by authLimiter on POST /api/auth/register and POST /api/auth/login. Exceeding the limit returns 429 Too Many Requests:
+Rate limits:
+- authLimiter (25 requests / 15 minutes per IP) on POST /api/auth/register and POST /api/auth/login.
+- passwordLimiter (10 requests / 15 minutes per IP) on PUT /api/auth/password.
+- apiLimiter (300 requests / 15 minutes per IP) across /api/* (excluding /api/health and /api/auth/csrf-token).
+- Exceeding a limit returns 429 Too Many Requests with { "success": false, "message": "..." }.
 
-Code (json):
-  {
-    "success": false,
-    "message": "Too many authentication attempts. Please try again later."
-  }
-
-POST /api/auth/register
-~~~~~~~~~~~~~~~~~~~~~~~
-- Access: Public (Rate Limited)
-- Request Body:
-  - name (string, required, trimmed, 2–50 characters)
-  - email (string, required, trimmed, valid email format, lowercased)
-  - password (string, required, 8–128 characters)
-- Success Response (201 Created):
-
-  Code (json):
-    {
-      "success": true,
-      "message": "Registration successful",
-      "token": "<jwt>",
-      "user": {
-        "id": "665f1a...",
-        "name": "Alex Carter",
-        "email": "alex@example.com",
-        "avatar": ""
-      }
-    }
-
-- Error Responses:
-  - 400: "Name is required", "Name must contain between 2 and 50 characters", "Email is required", "Please provide a valid email address", or "Password must contain between 8 and 128 characters"
-  - 409: "An account with this email already exists"
-  - 429: Rate limit exceeded
-  - 500: "Internal server error during registration"
-
-POST /api/auth/login
-~~~~~~~~~~~~~~~~~~~~
-- Access: Public (Rate Limited)
-- Request Body:
-  - email (string, required, trimmed, lowercased)
-  - password (string, required)
+GET /api/auth/csrf-token
+~~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Public
+- Behaviour: Sets readable devtrack_csrf cookie and returns matching CSRF token for SPA requests.
 - Success Response (200 OK):
 
   Code (json):
     {
       "success": true,
-      "message": "Login successful",
-      "token": "<jwt>",
+      "csrfToken": "<64_char_hex_token>"
+    }
+
+POST /api/auth/register
+~~~~~~~~~~~~~~~~~~~~~~~
+- Access: Public (Rate Limited + CSRF Required)
+- Request Body:
+  - name (string, required, trimmed, 2–50 characters)
+  - email (string, required, trimmed, valid email format, lowercased)
+  - password (string, required, 8–128 characters)
+- Success Response (201 Created): Sets HttpOnly cookie devtrack_token and CSRF cookie devtrack_csrf.
+
+  Code (json):
+    {
+      "success": true,
+      "message": "Registration successful",
+      "csrfToken": "<64_char_hex_token>",
       "user": {
         "id": "665f1a...",
         "name": "Alex Carter",
         "email": "alex@example.com",
-        "avatar": ""
+        "avatar": "",
+        "createdAt": "2026-12-21T12:00:00.000Z"
       }
     }
 
-- Error Responses:
-  - 400: "Email and password are required"
-  - 401: "Invalid email or password"
-  - 429: Rate limit exceeded
-  - 500: "Internal server error during login"
+- Error Responses: 400 (validation or operator payload), 403 (missing/invalid CSRF token), 409 (duplicate email), 429 (rate limit exceeded), 500
+
+POST /api/auth/login
+~~~~~~~~~~~~~~~~~~~~
+- Access: Public (Rate Limited + CSRF Required)
+- Request Body:
+  - email (string, required, trimmed, lowercased)
+  - password (string, required)
+- Success Response (200 OK): Sets HttpOnly cookie devtrack_token and rotates devtrack_csrf.
+
+  Code (json):
+    {
+      "success": true,
+      "message": "Login successful",
+      "csrfToken": "<64_char_hex_token>",
+      "user": {
+        "id": "665f1a...",
+        "name": "Alex Carter",
+        "email": "alex@example.com",
+        "avatar": "",
+        "createdAt": "2026-12-21T12:00:00.000Z"
+      }
+    }
+
+- Error Responses: 400 ("Email and password are required"), 401 ("Invalid email or password"), 403 (CSRF error), 429 (rate limit exceeded), 500
 
 POST /api/auth/logout
 ~~~~~~~~~~~~~~~~~~~~~
-- Access: Public (accepts optional Authorization: Bearer <token>)
-- Behaviour: If a valid Bearer token is provided and matches user.tokenVersion, increments user.tokenVersion in MongoDB so the token is rejected on future protected requests.
+- Access: Public (CSRF Required when cookie-based; accepts devtrack_token cookie or optional Bearer header)
+- Behaviour: If a valid token matches user.tokenVersion, increments user.tokenVersion in MongoDB and clears devtrack_token and devtrack_csrf cookies.
 - Success Response (200 OK):
 
   Code (json):
@@ -127,7 +132,7 @@ GET /api/auth/me
         "name": "Alex Carter",
         "email": "alex@example.com",
         "avatar": "",
-        "createdAt": "2026-12-20T12:00:00.000Z"
+        "createdAt": "2026-12-21T12:00:00.000Z"
       }
     }
 
@@ -135,43 +140,29 @@ GET /api/auth/me
 
 PUT /api/auth/profile
 ~~~~~~~~~~~~~~~~~~~~~
-- Access: Private (protect)
+- Access: Private (protect + CSRF)
 - Request Body:
   - name (string, required, trimmed, 2–50 characters)
-- Success Response (200 OK):
-
-  Code (json):
-    {
-      "success": true,
-      "message": "Profile updated successfully",
-      "user": {
-        "id": "665f1a...",
-        "name": "Alex Carter Jr",
-        "email": "alex@example.com",
-        "avatar": "",
-        "createdAt": "2026-12-20T12:00:00.000Z"
-      }
-    }
-
-- Error Responses: 400 (invalid name), 401 (unauthorized), 404 ("User account not found"), 500
+- Success Response (200 OK): `{ "success": true, "message": "Profile updated successfully", "user": { ... } }`
+- Error Responses: 400 (invalid name), 401, 403 (CSRF), 404 ("User account not found"), 500
 
 PUT /api/auth/password
 ~~~~~~~~~~~~~~~~~~~~~~
-- Access: Private (protect)
+- Access: Private (protect + CSRF + passwordLimiter)
 - Request Body:
   - currentPassword (string, required)
-  - newPassword (string, required, 8–128 characters)
-- Behaviour: Verifies currentPassword, hashes newPassword (bcrypt cost 12), increments tokenVersion (invalidating older JWTs), and returns a refreshed token for the active session.
+  - newPassword (string, required, 8–128 characters, must differ from currentPassword)
+- Behaviour: Verifies currentPassword, rejects reuse of currentPassword, hashes newPassword (bcrypt cost 12), increments tokenVersion (invalidating older tokens), and sets a refreshed HttpOnly auth cookie + CSRF token.
 - Success Response (200 OK):
 
   Code (json):
     {
       "success": true,
       "message": "Password updated successfully",
-      "token": "<refreshed_jwt>"
+      "csrfToken": "<64_char_hex_token>"
     }
 
-- Error Responses: 400 (missing/length error), 401 ("Current password is incorrect" or invalid token), 404 ("User account not found"), 500
+- Error Responses: 400 (validation or password reuse), 401 ("Current password is incorrect" or invalid token), 403 (CSRF), 404, 429 (rate limit), 500
 
 3. Dashboard (/api/dashboard)
 --------------------------------------------------------------------------------
@@ -179,45 +170,24 @@ PUT /api/auth/password
 GET /api/dashboard
 ~~~~~~~~~~~~~~~~~~
 - Access: Private (protect)
-- Success Response (200 OK):
-
-  Code (json):
-    {
-      "success": true,
-      "stats": {
-        "totalProjects": 2,
-        "planningProjects": 1,
-        "activeProjects": 1,
-        "completedProjects": 0,
-        "totalTasks": 3,
-        "pendingTasks": 1,
-        "inProgressTasks": 1,
-        "completedTasks": 1,
-        "totalIssues": 2,
-        "openIssues": 1,
-        "inProgressIssues": 0,
-        "resolvedIssues": 1,
-        "completionRate": 33
-      },
-      "recentProjects": [],
-      "recentTasks": [],
-      "recentIssues": []
-    }
-
-- Notes: recentProjects, recentTasks, and recentIssues return up to 5 newest documents belonging to the logged-in user. recentProjects include computed taskStats and openIssuesCount; recentTasks and recentIssues populate project with _id and name.
-- Error Responses: 401 (unauthorized), 500 ("Failed to load dashboard statistics")
+- Success Response (200 OK): Returns aggregate counts (stats) and up to 5 newest projected items (recentProjects with taskStats & openIssuesCount, recentTasks, and recentIssues).
+- Error Responses: 401, 500 ("Failed to load dashboard statistics")
 
 4. Projects (/api/projects)
 --------------------------------------------------------------------------------
 
-All endpoints under /api/projects require authentication (router.use(protect)) and operate strictly on documents owned by req.user._id.
+All endpoints under /api/projects require authentication (router.use(protect)) and CSRF on mutating requests.
 
 GET /api/projects
 ~~~~~~~~~~~~~~~~~
 - Query Parameters (all optional):
-  - status: "Planning" | "Active" | "Completed"
-  - priority: "Low" | "Medium" | "High"
-  - search: case-insensitive match on name or description
+  - status: "Planning" | "Active" | "Completed" (invalid non-empty value returns 400)
+  - priority: "Low" | "Medium" | "High" (invalid non-empty value returns 400)
+  - search: case-insensitive regex-escaped match on name or description
+  - page: positive integer (default 1; non-integer or < 1 returns 400)
+  - limit: positive integer (default 10, capped at 100; non-integer or < 1 returns 400)
+  - sortBy: one of createdAt | updatedAt | name | deadline | startDate | status | priority (default createdAt)
+  - sortOrder: asc | desc (default desc)
 - Success Response (200 OK):
 
   Code (json):
@@ -239,137 +209,115 @@ GET /api/projects
           "taskStats": { "total": 2, "completed": 1 },
           "openIssuesCount": 1
         }
-      ]
+      ],
+      "pagination": {
+        "page": 1,
+        "limit": 10,
+        "total": 1,
+        "totalPages": 1,
+        "hasNextPage": false,
+        "hasPrevPage": false
+      }
     }
 
-- Error Responses: 401, 500
+- Error Responses: 400 (invalid filter/pagination/sort), 401, 500
 
 POST /api/projects
 ~~~~~~~~~~~~~~~~~~
-- Request Body:
-  - name (string, required, 2–100 chars)
-  - description (string, optional, max 1000 chars, default "")
-  - startDate (string | null, optional ISO date)
-  - deadline (string | null, optional ISO date; must be >= startDate when both are provided)
-  - status (string, optional, default "Planning", enum ["Planning", "Active", "Completed"])
-  - priority (string, optional, default "Medium", enum ["Low", "Medium", "High"])
-- Success Response (201 Created): { "success": true, "message": "Project created successfully", "project": { ... } }
-- Error Responses: 400 (validation or "Deadline cannot be earlier than start date"), 401, 500
+- Request Body: name (2–100 chars, required), description (<= 1000), startDate (strict calendar date), deadline (>= startDate), status, priority
+- Success Response (201 Created): `{ "success": true, "message": "Project created successfully", "project": { ... } }`
+- Error Responses: 400, 401, 403, 500
 
 GET /api/projects/:id
 ~~~~~~~~~~~~~~~~~~~~~
-- Path Parameter: id (MongoDB ObjectId)
-- Success Response (200 OK): { "success": true, "project": { ..., "taskStats": {...}, "openIssuesCount": 0 }, "tasks": [...], "issues": [...] }
+- Success Response (200 OK): `{ "success": true, "project": { ..., "taskStats": {...}, "openIssuesCount": 0 }, "tasks": [...], "issues": [...] }`
 - Error Responses: 400 ("Invalid project ID"), 401, 404 ("Project not found"), 500
 
 PUT /api/projects/:id
 ~~~~~~~~~~~~~~~~~~~~~
-- Path Parameter: id (MongoDB ObjectId)
-- Request Body: Any subset of name, description, startDate, deadline, status, priority (validates effective deadline >= startDate)
-- Success Response (200 OK): { "success": true, "message": "Project updated successfully", "project": { ... } }
-- Error Responses: 400, 401, 404 ("Project not found"), 500
+- Request Body: Any subset of name, description, startDate, deadline, status, priority
+- Success Response (200 OK): `{ "success": true, "message": "Project updated successfully", "project": { ... } }`
+- Error Responses: 400, 401, 403, 404, 500
 
 DELETE /api/projects/:id
 ~~~~~~~~~~~~~~~~~~~~~~~~
-- Path Parameter: id (MongoDB ObjectId)
-- Behaviour: Deletes the owned project and cascade-deletes all tasks and issues linked to that project and user.
-- Success Response (200 OK): { "success": true, "message": "Project deleted successfully" }
-- Error Responses: 400, 401, 404, 500
+- Behaviour: Atomically deletes the owned project and all linked tasks and issues via transaction (or sequential fallback on standalone MongoDB).
+- Success Response (200 OK): `{ "success": true, "message": "Project deleted successfully" }`
+- Error Responses: 400, 401, 403, 404, 500
 
 5. Tasks (/api/tasks)
 --------------------------------------------------------------------------------
 
-All endpoints under /api/tasks require authentication (router.use(protect)). Responses populate project with _id, name, status, and priority.
+All endpoints under /api/tasks require authentication (router.use(protect)) and CSRF on mutating requests. Responses populate project with _id, name, status, and priority.
 
 GET /api/tasks
 ~~~~~~~~~~~~~~
 - Query Parameters (all optional):
-  - project (ObjectId string — returns 400 "Invalid project filter ID" if malformed)
-  - status: "Todo" | "In Progress" | "Done"
-  - priority: "Low" | "Medium" | "High"
+  - project (ObjectId string — returns 400 if malformed)
+  - status: "Todo" | "In Progress" | "Done" (invalid value returns 400)
+  - priority: "Low" | "Medium" | "High" (invalid value returns 400)
   - search: case-insensitive match on title or description
-- Success Response (200 OK): { "success": true, "count": 1, "tasks": [ ... ] }
+  - page, limit (default 10, max 100), sortBy (createdAt | updatedAt | title | dueDate | status | priority), sortOrder (asc | desc)
+- Success Response (200 OK): `{ "success": true, "count": 1, "tasks": [ ... ], "pagination": { ... } }`
 
 POST /api/tasks
 ~~~~~~~~~~~~~~~
-- Request Body:
-  - title (string, required, 2–150 chars)
-  - project (ObjectId string, required — must belong to req.user._id)
-  - description (string, optional, max 1000 chars)
-  - status (string, optional, default "Todo", enum ["Todo", "In Progress", "Done"])
-  - priority (string, optional, default "Medium", enum ["Low", "Medium", "High"])
-  - dueDate (string | null, optional ISO date)
-- Success Response (201 Created): { "success": true, "message": "Task created successfully", "task": { ... } }
-- Error Responses: 400 (validation or invalid project ID), 401, 404 ("Associated project not found"), 500
+- Request Body: title (required, 2–150 chars), project (ObjectId required & owned), description (<= 1000), status, priority, dueDate
+- Success Response (201 Created): `{ "success": true, "message": "Task created successfully", "task": { ... } }`
 
 GET /api/tasks/:id
 ~~~~~~~~~~~~~~~~~~
-- Success Response (200 OK): { "success": true, "task": { ... } }
-- Error Responses: 400 ("Invalid task ID"), 401, 404 ("Task not found"), 500
+- Success Response (200 OK): `{ "success": true, "task": { ... } }`
 
 PUT /api/tasks/:id
 ~~~~~~~~~~~~~~~~~~
-- Request Body: Any subset of title, description, project (verifies ownership if changed), status, priority, dueDate
-- Success Response (200 OK): { "success": true, "message": "Task updated successfully", "task": { ... } }
-- Error Responses: 400, 401, 404 ("Task not found" or "Associated project not found"), 500
+- Success Response (200 OK): `{ "success": true, "message": "Task updated successfully", "task": { ... } }`
 
 PATCH /api/tasks/:id/status
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- Request Body: { "status": "Todo" | "In Progress" | "Done" }
-- Success Response (200 OK): { "success": true, "message": "Task status updated", "task": { ... } }
-- Error Responses: 400, 401, 404, 500
+- Request Body: `{ "status": "Todo" | "In Progress" | "Done" }`
+- Success Response (200 OK): `{ "success": true, "message": "Task status updated", "task": { ... } }`
 
 DELETE /api/tasks/:id
 ~~~~~~~~~~~~~~~~~~~~~
-- Success Response (200 OK): { "success": true, "message": "Task deleted successfully" }
-- Error Responses: 400, 401, 404, 500
+- Success Response (200 OK): `{ "success": true, "message": "Task deleted successfully" }`
 
 6. Issues (/api/issues)
 --------------------------------------------------------------------------------
 
-All endpoints under /api/issues require authentication (router.use(protect)). Responses populate project with _id, name, status, and priority.
+All endpoints under /api/issues require authentication (router.use(protect)) and CSRF on mutating requests. Responses populate project with _id, name, status, and priority.
 
 GET /api/issues
 ~~~~~~~~~~~~~~~
 - Query Parameters (all optional):
-  - project (ObjectId string — returns 400 "Invalid project filter ID" if malformed)
-  - severity: "Low" | "Medium" | "High" | "Critical"
-  - status: "Open" | "In Progress" | "Resolved"
+  - project (ObjectId string — returns 400 if malformed)
+  - severity: "Low" | "Medium" | "High" | "Critical" (invalid value returns 400)
+  - status: "Open" | "In Progress" | "Resolved" (invalid value returns 400)
   - search: case-insensitive match on title or description
-- Success Response (200 OK): { "success": true, "count": 1, "issues": [ ... ] }
+  - page, limit (default 10, max 100), sortBy (createdAt | updatedAt | title | severity | status), sortOrder (asc | desc)
+- Success Response (200 OK): `{ "success": true, "count": 1, "issues": [ ... ], "pagination": { ... } }`
 
 POST /api/issues
 ~~~~~~~~~~~~~~~~
-- Request Body:
-  - title (string, required, 2–150 chars)
-  - project (ObjectId string, required — must belong to req.user._id)
-  - description (string, optional, max 1500 chars)
-  - severity (string, optional, default "Medium", enum ["Low", "Medium", "High", "Critical"])
-  - status (string, optional, default "Open", enum ["Open", "In Progress", "Resolved"])
-- Success Response (201 Created): { "success": true, "message": "Issue reported successfully", "issue": { ... } }
-- Error Responses: 400, 401, 404 ("Associated project not found"), 500
+- Request Body: title (required, 2–150 chars), project (ObjectId required & owned), description (<= 1500), severity, status
+- Success Response (201 Created): `{ "success": true, "message": "Issue reported successfully", "issue": { ... } }`
 
 GET /api/issues/:id
 ~~~~~~~~~~~~~~~~~~~
-- Success Response (200 OK): { "success": true, "issue": { ... } }
-- Error Responses: 400 ("Invalid issue ID"), 401, 404 ("Issue not found"), 500
+- Success Response (200 OK): `{ "success": true, "issue": { ... } }`
 
 PUT /api/issues/:id
 ~~~~~~~~~~~~~~~~~~~
-- Request Body: Any subset of title, description, project (verifies ownership if changed), severity, status
-- Success Response (200 OK): { "success": true, "message": "Issue updated successfully", "issue": { ... } }
-- Error Responses: 400, 401, 404, 500
+- Success Response (200 OK): `{ "success": true, "message": "Issue updated successfully", "issue": { ... } }`
 
 PATCH /api/issues/:id/status
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- Request Body: { "status": "Open" | "In Progress" | "Resolved" }
-- Success Response (200 OK): { "success": true, "message": "Issue status updated", "issue": { ... } }
-- Error Responses: 400, 401, 404, 500
+- Request Body: `{ "status": "Open" | "In Progress" | "Resolved" }`
+- Success Response (200 OK): `{ "success": true, "message": "Issue status updated", "issue": { ... } }`
 
 DELETE /api/issues/:id
 ~~~~~~~~~~~~~~~~~~~~~~
-- Success Response (200 OK): { "success": true, "message": "Issue deleted successfully" }
-- Error Responses: 400, 401, 404, 500
+- Success Response (200 OK): `{ "success": true, "message": "Issue deleted successfully" }`
 
 7. Common Middleware Error Responses
 --------------------------------------------------------------------------------
@@ -377,14 +325,20 @@ DELETE /api/issues/:id
 +--------+-----------------------------------------------+------------------------------------------------------+
 | Status | Trigger                                       | Example Response                                     |
 +--------+-----------------------------------------------+------------------------------------------------------+
-| 400    | Invalid JSON body, Mongoose ValidationError,  | { "success": false, "message": "Invalid JSON         |
-|        | or Mongoose CastError                         | payload" }                                           |
+| 400    | Invalid JSON body, Mongo operator key         | { "success": false, "message": "Invalid JSON         |
+|        | ($ / .), Mongoose ValidationError / CastError | payload" }                                           |
 +--------+-----------------------------------------------+------------------------------------------------------+
-| 401    | Missing Bearer prefix, expired/invalid JWT,   | { "success": false, "message": "Invalid or expired   |
-|        | or tokenVersion mismatch                      | token." }                                            |
+| 401    | Missing auth cookie/header, expired/invalid   | { "success": false, "message": "Invalid or expired   |
+|        | JWT, or tokenVersion mismatch                 | token." }                                            |
++--------+-----------------------------------------------+------------------------------------------------------+
+| 403    | Missing/mismatched CSRF token or disallowed   | { "success": false, "message": "Invalid or missing   |
+|        | Origin header on state-changing request       | CSRF token." }                                       |
 +--------+-----------------------------------------------+------------------------------------------------------+
 | 404    | Unmatched route or resource not owned by      | { "success": false, "message": "Route not found:     |
 |        | req.user._id                                  | GET /api/unknown" }                                  |
++--------+-----------------------------------------------+------------------------------------------------------+
+| 429    | Exceeded authLimiter, passwordLimiter, or     | { "success": false, "message": "Too many             |
+|        | apiLimiter threshold                          | authentication attempts. Please try again later." }  |
 +--------+-----------------------------------------------+------------------------------------------------------+
 | 500    | Unexpected unhandled error (internal message  | { "success": false, "message": "Internal server      |
 |        | hidden from client)                           | error" }                                             |

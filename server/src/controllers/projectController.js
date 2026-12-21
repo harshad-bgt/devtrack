@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Project, {
   PROJECT_PRIORITIES,
   PROJECT_STATUSES,
@@ -6,12 +7,30 @@ import Task from "../models/Task.js";
 import Issue from "../models/Issue.js";
 import {
   attachProjectMetrics,
+  buildPaginationMeta,
   buildSearchFilter,
   isValidObjectId,
   parseOptionalDate,
+  parsePaginationAndSort,
   validateEnumField,
   validateTextField,
 } from "../utils/validators.js";
+
+const PROJECT_SORT_FIELDS = [
+  "createdAt",
+  "updatedAt",
+  "name",
+  "deadline",
+  "startDate",
+  "status",
+  "priority",
+];
+
+const isUnsupportedTransactionError = (error) =>
+  error?.code === 20 ||
+  /Transaction numbers are only allowed on a replica set/i.test(
+    error?.message || ""
+  );
 
 // @desc    Get all projects for the logged-in user
 // @route   GET /api/projects
@@ -21,12 +40,34 @@ export const getProjects = async (req, res) => {
     const { status, priority, search } = req.query;
     const query = { user: req.user._id };
 
-    if (status && PROJECT_STATUSES.includes(status)) {
+    if (status !== undefined && status !== "") {
+      if (!PROJECT_STATUSES.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid project status filter",
+        });
+      }
       query.status = status;
     }
 
-    if (priority && PROJECT_PRIORITIES.includes(priority)) {
+    if (priority !== undefined && priority !== "") {
+      if (!PROJECT_PRIORITIES.includes(priority)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid project priority filter",
+        });
+      }
       query.priority = priority;
+    }
+
+    const pagination = parsePaginationAndSort(req.query, {
+      allowedSortFields: PROJECT_SORT_FIELDS,
+    });
+    if (pagination.error) {
+      return res.status(400).json({
+        success: false,
+        message: pagination.error,
+      });
     }
 
     const searchConditions = buildSearchFilter(search, ["name", "description"]);
@@ -34,7 +75,16 @@ export const getProjects = async (req, res) => {
       query.$or = searchConditions;
     }
 
-    const projects = await Project.find(query).sort({ createdAt: -1 });
+    const [total, projects] = await Promise.all([
+      Project.countDocuments(query),
+      Project.find(query)
+        .select("-__v")
+        .sort(pagination.sort)
+        .skip(pagination.skip)
+        .limit(pagination.limit)
+        .lean(),
+    ]);
+
     const projectsWithMetrics = await attachProjectMetrics(
       projects,
       req.user._id
@@ -44,6 +94,11 @@ export const getProjects = async (req, res) => {
       success: true,
       count: projectsWithMetrics.length,
       projects: projectsWithMetrics,
+      pagination: buildPaginationMeta(
+        total,
+        pagination.page,
+        pagination.limit
+      ),
     });
   } catch (error) {
     console.error("Get projects error:", error.message);
@@ -68,7 +123,9 @@ export const getProjectById = async (req, res) => {
       });
     }
 
-    const project = await Project.findOne({ _id: id, user: req.user._id });
+    const project = await Project.findOne({ _id: id, user: req.user._id })
+      .select("-__v")
+      .lean();
 
     if (!project) {
       return res.status(404).json({
@@ -78,12 +135,14 @@ export const getProjectById = async (req, res) => {
     }
 
     const [tasks, issues] = await Promise.all([
-      Task.find({ project: project._id, user: req.user._id }).sort({
-        createdAt: -1,
-      }),
-      Issue.find({ project: project._id, user: req.user._id }).sort({
-        createdAt: -1,
-      }),
+      Task.find({ project: project._id, user: req.user._id })
+        .select("-__v")
+        .sort({ createdAt: -1, _id: -1 })
+        .lean(),
+      Issue.find({ project: project._id, user: req.user._id })
+        .select("-__v")
+        .sort({ createdAt: -1, _id: -1 })
+        .lean(),
     ]);
 
     const completedTasks = tasks.filter((t) => t.status === "Done").length;
@@ -94,7 +153,7 @@ export const getProjectById = async (req, res) => {
     return res.status(200).json({
       success: true,
       project: {
-        ...project.toObject(),
+        ...project,
         taskStats: {
           total: tasks.length,
           completed: completedTasks,
@@ -342,23 +401,56 @@ export const deleteProject = async (req, res) => {
       });
     }
 
-    const project = await Project.findOneAndDelete({
-      _id: id,
-      user: req.user._id,
-    });
+    let deletedProject = null;
+    const session = await mongoose.startSession();
 
-    if (!project) {
+    try {
+      await session.withTransaction(async () => {
+        deletedProject = await Project.findOneAndDelete({
+          _id: id,
+          user: req.user._id,
+        }).session(session);
+
+        if (!deletedProject) return;
+
+        await Promise.all([
+          Task.deleteMany({
+            project: deletedProject._id,
+            user: req.user._id,
+          }).session(session),
+          Issue.deleteMany({
+            project: deletedProject._id,
+            user: req.user._id,
+          }).session(session),
+        ]);
+      });
+    } catch (txError) {
+      if (!isUnsupportedTransactionError(txError)) {
+        throw txError;
+      }
+
+      // Fallback when connected to a standalone MongoDB instance without replica set transactions
+      deletedProject = await Project.findOneAndDelete({
+        _id: id,
+        user: req.user._id,
+      });
+
+      if (deletedProject) {
+        await Promise.all([
+          Task.deleteMany({ project: deletedProject._id, user: req.user._id }),
+          Issue.deleteMany({ project: deletedProject._id, user: req.user._id }),
+        ]);
+      }
+    } finally {
+      await session.endSession();
+    }
+
+    if (!deletedProject) {
       return res.status(404).json({
         success: false,
         message: "Project not found",
       });
     }
-
-    // Remove associated tasks and issues so no orphaned records remain
-    await Promise.all([
-      Task.deleteMany({ project: project._id, user: req.user._id }),
-      Issue.deleteMany({ project: project._id, user: req.user._id }),
-    ]);
 
     return res.status(200).json({
       success: true,

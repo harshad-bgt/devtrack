@@ -1,12 +1,23 @@
 import Task, { TASK_PRIORITIES, TASK_STATUSES } from "../models/Task.js";
 import {
+  buildPaginationMeta,
   buildSearchFilter,
   isValidObjectId,
   parseOptionalDate,
+  parsePaginationAndSort,
   validateEnumField,
   validateTextField,
   verifyOwnedProject,
 } from "../utils/validators.js";
+
+const TASK_SORT_FIELDS = [
+  "createdAt",
+  "updatedAt",
+  "title",
+  "dueDate",
+  "status",
+  "priority",
+];
 
 // @desc    Get all tasks for the logged-in user
 // @route   GET /api/tasks
@@ -16,7 +27,7 @@ export const getTasks = async (req, res) => {
     const { project, status, priority, search } = req.query;
     const query = { user: req.user._id };
 
-    if (project) {
+    if (project !== undefined && project !== "") {
       if (!isValidObjectId(project)) {
         return res.status(400).json({
           success: false,
@@ -26,12 +37,34 @@ export const getTasks = async (req, res) => {
       query.project = project;
     }
 
-    if (status && TASK_STATUSES.includes(status)) {
+    if (status !== undefined && status !== "") {
+      if (!TASK_STATUSES.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid task status filter",
+        });
+      }
       query.status = status;
     }
 
-    if (priority && TASK_PRIORITIES.includes(priority)) {
+    if (priority !== undefined && priority !== "") {
+      if (!TASK_PRIORITIES.includes(priority)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid task priority filter",
+        });
+      }
       query.priority = priority;
+    }
+
+    const pagination = parsePaginationAndSort(req.query, {
+      allowedSortFields: TASK_SORT_FIELDS,
+    });
+    if (pagination.error) {
+      return res.status(400).json({
+        success: false,
+        message: pagination.error,
+      });
     }
 
     const searchConditions = buildSearchFilter(search, ["title", "description"]);
@@ -39,14 +72,26 @@ export const getTasks = async (req, res) => {
       query.$or = searchConditions;
     }
 
-    const tasks = await Task.find(query)
-      .populate("project", "name status priority")
-      .sort({ createdAt: -1 });
+    const [total, tasks] = await Promise.all([
+      Task.countDocuments(query),
+      Task.find(query)
+        .select("-__v")
+        .populate("project", "name status priority")
+        .sort(pagination.sort)
+        .skip(pagination.skip)
+        .limit(pagination.limit)
+        .lean(),
+    ]);
 
     return res.status(200).json({
       success: true,
       count: tasks.length,
       tasks,
+      pagination: buildPaginationMeta(
+        total,
+        pagination.page,
+        pagination.limit
+      ),
     });
   } catch (error) {
     console.error("Get tasks error:", error.message);
@@ -71,10 +116,10 @@ export const getTaskById = async (req, res) => {
       });
     }
 
-    const task = await Task.findOne({ _id: id, user: req.user._id }).populate(
-      "project",
-      "name status priority"
-    );
+    const task = await Task.findOne({ _id: id, user: req.user._id })
+      .select("-__v")
+      .populate("project", "name status priority")
+      .lean();
 
     if (!task) {
       return res.status(404).json({

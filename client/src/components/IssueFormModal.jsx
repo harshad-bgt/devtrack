@@ -1,5 +1,6 @@
 import { useState } from "react";
-import api, { getErrorMessage } from "../api/axios";
+import { getErrorMessage } from "../api/axios";
+import { issuesApi } from "../api/resources";
 import { ISSUE_SEVERITIES, ISSUE_STATUSES } from "../utils/formatters";
 import Modal from "./Modal";
 
@@ -57,11 +58,11 @@ const IssueFormContent = ({
         status: formData.status,
       };
 
-      const { data } = isEdit
-        ? await api.put(`/issues/${initialData._id}`, payload)
-        : await api.post("/issues", payload);
+      const data = isEdit
+        ? await issuesApi.update(initialData._id, payload)
+        : await issuesApi.create(payload);
 
-      onSaved(data.issue);
+      onSaved(data.issue, isEdit ? "updated" : "created");
       onClose();
     } catch (err) {
       setError(getErrorMessage(err, "Failed to save issue"));

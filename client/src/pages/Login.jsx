@@ -11,7 +11,7 @@ const Login = () => {
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const { login } = useAuth();
+  const { login, sessionMessage, clearSessionMessage } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTo = location.state?.from?.pathname || "/dashboard";
@@ -19,6 +19,7 @@ const Login = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError("");
+    clearSessionMessage?.();
 
     if (!email.trim() || !password) {
       setError("Please enter your email and password.");
@@ -35,6 +36,8 @@ const Login = () => {
       setSubmitting(false);
     }
   };
+
+  const alertMessage = error || sessionMessage;
 
   return (
     <div className="flex min-h-screen flex-col justify-center bg-slate-50 px-4 py-12 sm:px-6 lg:px-8">
@@ -53,12 +56,16 @@ const Login = () => {
 
         <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs sm:p-8">
           <form onSubmit={handleSubmit} className="space-y-4">
-            {error && (
+            {alertMessage && (
               <div
                 role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700"
+                className={`rounded-lg border px-3.5 py-2.5 text-sm ${
+                  error
+                    ? "border-rose-200 bg-rose-50 text-rose-700"
+                    : "border-amber-200 bg-amber-50 text-amber-800"
+                }`}
               >
-                {error}
+                {alertMessage}
               </div>
             )}
 

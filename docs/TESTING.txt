@@ -1,124 +1,154 @@
 DevTrack Testing Documentation
 ================================================================================
 
-This document describes the automated test suite, frontend build/lint checks, database isolation strategy, and the exact test results observed in the current repository.
+This document describes the automated backend integration tests, automated frontend Vitest/React Testing Library tests, test database safety controls, build/security checks, and observed results.
 
-1. Testing Approach & Framework
+1. Testing Approach & Frameworks
 --------------------------------------------------------------------------------
 
-- Backend Integration Testing: Uses Node.js's built-in test runner (node --test), assertion library (node:assert/strict), and native fetch API—avoiding external test frameworks or mocking libraries.
-- App Binding: server/tests/api.test.js (../server/tests/api.test.js) imports the Express app directly from server/src/app.js (../server/src/app.js) and binds it to an ephemeral OS-assigned port (app.listen(0)), allowing tests to run even if port 5000 is occupied.
-- Frontend Verification: Uses ESLint (eslint .) for static analysis (including eslint-plugin-react-hooks and eslint-plugin-react-refresh) and Vite (vite build) to verify production bundling.
+- Backend Integration Testing: Uses Node.js's built-in test runner (node --test), assertion library (node:assert/strict), and native fetch API with cookie-jar & CSRF session tracking.
+- Isolated Express Binding: server/tests/api.test.js (../server/tests/api.test.js) imports both app and createApp from server/src/app.js (../server/src/app.js) and binds ephemeral OS-assigned ports (app.listen(0)), allowing full integration tests and isolated 429 rate-limit verification without interfering with dev servers.
+- Frontend Unit & Component Testing: Uses Vitest 5 (vitest run), React Testing Library (@testing-library/react), @testing-library/jest-dom, @testing-library/user-event, and jsdom configured in client/vite.config.js (../client/vite.config.js) and client/src/test/setup.js (../client/src/test/setup.js).
+- Static Analysis & Security Audits: ESLint (eslint .), Vite production build (vite build), Node syntax checks (node --check), and production dependency vulnerability audits (npm audit --omit=dev).
 
-2. Test Environment & Database Isolation
+2. Test Environment & Database Safety Guards
 --------------------------------------------------------------------------------
 
-- Environment Setup:
-  - Loads .env via import "dotenv/config".
-  - Sets process.env.NODE_ENV = "test" (which suppresses HTTP request logging in app.js).
-  - Uses process.env.JWT_SECRET (falling back to "devtrack-test-secret-key" if unset in an isolated CI environment).
-- Isolated Database Strategy:
-  - Connects to process.env.TEST_MONGODB_URI || process.env.MONGODB_URI with { dbName: "devtrack_automated_test" }.
-  - Passing dbName: "devtrack_automated_test" keeps all test writes and cleanup operations completely separate from your development/primary MongoDB Atlas database.
-  - before and after hooks run deleteMany({}) across User, Project, Task, and Issue inside devtrack_automated_test only, then disconnect Mongoose and close the HTTP server.
+- Environment Configuration:
+  - Enforces process.env.NODE_ENV = "test" (suppresses Morgan access logs).
+  - Loads TEST_MONGODB_URI || MONGODB_URI and enforces dbName: TEST_MONGODB_DB_NAME || "devtrack_automated_test".
+- Programmatic Safety Guards against Production Cleanup:
+  - assertSafeTestDatabase() verifies process.env.NODE_ENV === "test", requires the test database name to end with "_test", and rejects reserved names (devtrack, prod, production, main, admin, local, config).
+  - clearTestCollections() re-verifies assertSafeTestDatabase() and asserts mongoose.connection.name === TEST_DB_NAME before invoking deleteMany({}) in before() and after() lifecycle hooks.
 
 3. Automated Backend Test Cases (server/tests/api.test.js)
 --------------------------------------------------------------------------------
 
-The backend suite contains 11 integration tests inside one suite (DevTrack API Integration Tests):
+The backend integration suite runs 14 tests across 1 suite (DevTrack API Integration Tests):
 
 +----+--------------------+-----------------------------------+----------------------------------------+
-| #  | Category           | Test Case Description             | Verified Status / Behaviour            |
+| #  | Category           | Test Case                         | Verified Status / Behaviour            |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 1  | Health             | GET /api/health returns healthy   | 200, success: true,                    |
+| 1  | Health             | returns welcome and healthy       | 200 on GET / and GET /api/health with  |
 |    |                    | database status                   | database: "connected"                  |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 2  | Authorization      | rejects unauthenticated requests  | 401 on /auth/me, /dashboard,           |
-|    |                    | to protected routes               | /projects, /tasks, /issues without     |
-|    |                    |                                   | token                                  |
+| 2  | Auth & Expiration  | rejects unauthenticated and       | 401 across private routes; 401 on      |
+|    |                    | expired JWT requests to protected | expired JWT cookie                     |
+|    |                    | routes                            |                                        |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 3  | Auth / Validation  | registers a new user, hides       | 201 with token and                     |
-|    |                    | password, and rejects duplicate   | user.password === undefined; 409 on    |
-|    |                    | emails                            | case-insensitive duplicate email;      |
-|    |                    |                                   | creates User B (bob@example.com)       |
+| 3  | Registration &     | registers a new user, hides       | 400 invalid signup, 201 creates user   |
+|    | Cookies            | password/token, sets HttpOnly     | with HttpOnly devtrack_token cookie    |
+|    |                    | cookie, and validates input       | (omits token/password from JSON), 409  |
+|    |                    |                                   | case-insensitive duplicate             |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 4  | Auth               | logs in valid credentials and     | 401 on wrong password; 200 with token  |
-|    |                    | rejects invalid credentials       | and user.password === undefined on     |
-|    |                    |                                   | valid credentials                      |
+| 4  | CSRF & Sanitization| enforces CSRF protection, rejects | 403 missing/mismatched X-CSRF-Token,   |
+|    |                    | NoSQL operators, and rejects      | 400 $ne operator payload, 400 broken   |
+|    |                    | malformed JSON                    | JSON syntax                            |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 5  | Projects CRUD &    | supports project CRUD and         | 400 when deadline < startDate; 201     |
-|    | Validation         | validates dates                   | project creation; 200 filtered list    |
-|    |                    |                                   | (?search=Core&status=Active); 200 PUT  |
-|    |                    |                                   | update; 400 on malformed ObjectId      |
-|    |                    |                                   | (not-an-id)                            |
+| 5  | Login, Profile &   | logs in valid credentials,        | 401 wrong password, 200 login, 400/200 |
+|    | Password Rotation  | rejects invalid credentials,      | profile update, 400 password reuse,    |
+|    |                    | updates profile, and rotates      | 401 wrong current password, 200        |
+|    |                    | tokenVersion on password change   | rotation revokes prior JWT (401)       |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 6  | Tasks CRUD &       | supports task CRUD, status patch, | 201 create linked to owned project;    |
-|    | Filtering          | and filtering                     | 200 PATCH /tasks/:id/status to "Done"; |
-|    |                    |                                   | 200 filtered list                      |
-|    |                    |                                   | (?status=Done&search=integration)      |
+| 6  | Projects & Dates   | supports project CRUD, strict     | 400 deadline < startDate, 400 rollover |
+|    |                    | calendar date validation, and     | date "2026-02-30", 201 create, 200     |
+|    |                    | nested project details            | details + regex-escaped "(v2)" search  |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 7  | Issues CRUD &      | supports issue CRUD, status       | 201 create linked to owned project;    |
-|    | Filtering          | patch, and filtering              | 200 PATCH /issues/:id/status to        |
-|    |                    |                                   | "Resolved"; 200 filtered list          |
-|    |                    |                                   | (?severity=Critical&status=Resolved)   |
+| 7  | Tasks CRUD         | supports task CRUD, status patch, | 201 create, 200 GET/PUT/PATCH/filtered |
+|    |                    | filtering, and filter validation  | GET/DELETE, 400 invalid status filter  |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 8  | Dashboard          | computes real MongoDB dashboard   | 200 returning totalProjects: 1,        |
-|    |                    | stats                             | totalTasks: 1, completedTasks: 1,      |
-|    |                    |                                   | completionRate: 100, resolvedIssues: 1 |
+| 8  | Issues CRUD        | supports issue CRUD, status       | 201 create, 200 GET/PUT/PATCH/filtered |
+|    |                    | patch, filtering, and deletion    | GET/DELETE                             |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 9  | Ownership          | enforces user ownership isolation | User B receives 404 on                 |
-|    | Isolation          | across projects, tasks, and       | GET/PUT/DELETE /projects/:id,          |
-|    |                    | issues                            | POST /tasks with User A's project,     |
-|    |                    |                                   | GET /tasks/:id, and GET /issues/:id    |
+| 9  | Pagination &       | supports pagination,              | page, limit=2, total=3, totalPages=2,  |
+|    | Sorting            | deterministic sorting, and        | hasNextPage/hasPrevPage, sortBy=name,  |
+|    |                    | parameter validation              | 400 on page=0 / sortBy=__proto__       |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 10 | Cascade Deletion   | cascade deletes project tasks and | DELETE /projects/:id returns 200;      |
-|    |                    | issues when a project is deleted  | subsequent GET /tasks/:id and          |
-|    |                    |                                   | GET /issues/:id return 404             |
+| 10 | Dashboard          | computes real MongoDB dashboard   | 200 live counts, completionRate: 100,  |
+|    |                    | stats                             | populated recentProjects/Tasks/Issues  |
 +----+--------------------+-----------------------------------+----------------------------------------+
-| 11 | Logout             | invalidates JWT on logout         | POST /api/auth/logout returns 200;     |
-|    | Invalidation       |                                   | subsequent GET /api/auth/me with that  |
-|    |                    |                                   | same JWT returns 401                   |
+| 11 | Data Isolation     | enforces user ownership isolation | User B blocked (404) on projects,      |
+|    |                    | across projects, tasks, and       | tasks, issues, cross-user task/issue   |
+|    |                    | issues                            | create, and task project reassignment  |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 12 | Cascade Deletion   | cascade deletes project tasks and | DELETE /projects/:id deletes project   |
+|    |                    | issues when a project is deleted  | and children atomically (404 after)    |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 13 | Logout Revocation  | invalidates JWT cookie on logout  | Clears auth cookie and replaying old   |
+|    |                    |                                   | cookie fails with 401                  |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 14 | Rate Limiting      | enforces authentication rate      | Isolated createApp({ authRateLimitMax: |
+|    |                    | limiting (429) on repeated login  | 2 }) returns 429 on 3rd attempt        |
 +----+--------------------+-----------------------------------+----------------------------------------+
 
-4. How to Execute Tests & Checks
+4. Automated Frontend Test Suite (client/src/test/)
+--------------------------------------------------------------------------------
+
+The frontend Vitest suite executes 10 component and routing tests across 3 test files:
+
+- client/src/test/AuthPages.test.jsx (3 tests):
+  - Displays session-expiration notice and submits Login credentials.
+  - Displays API error banner when Login fails.
+  - Validates mismatched passwords on Register and submits valid registration.
+- client/src/test/ProtectedAndDashboard.test.jsx (4 tests):
+  - Shows loading spinner and redirects unauthenticated users on ProtectedRoute.
+  - Redirects authenticated users away from GuestRoute to /dashboard.
+  - Handles Dashboard loading spinner, API error with working Retry, and live stats rendering.
+  - Renders Dashboard empty states cleanly when user has no records.
+- client/src/test/ResourceViews.test.jsx (3 tests):
+  - Renders Projects list, triggers Next page pagination (page=2), and checks count badge.
+  - Opens ProjectFormModal, submits new project creation, and shows confirmation banner.
+  - Performs inline task status update on Tasks page and verifies Issues empty state.
+
+5. How to Execute Tests & Quality Checks
 --------------------------------------------------------------------------------
 
 Code (bash):
-  # Backend automated API tests
+  # Backend API integration tests
   cd server
   npm test
 
-  # Frontend ESLint and production build
+  # Frontend component tests, lint, and production build
   cd client
+  npm test
   npm run lint
   npm run build
 
-Note — Prerequisite: Running cd server && npm test requires network access to MongoDB Atlas (with your IP allowed in Atlas Network Access) or a reachable TEST_MONGODB_URI configured in server/.env.
+  # Production dependency security audit
+  cd server && npm audit --omit=dev
+  cd client && npm audit --omit=dev
 
-5. Actual Executed Results
+6. Actual Observed Verification Results
 --------------------------------------------------------------------------------
 
-Executed directly against the current repository:
++----------------------------------+------------------------------------+----------------------------------------+
+| Check                            | Command                            | Observed Outcome                       |
++----------------------------------+------------------------------------+----------------------------------------+
+| Backend API Integration Suite    | cd server && npm test              | Passed — 14 / 14 tests passed, 0 fail, |
+|                                  |                                    | 0 skipped (84283.99ms) against         |
+|                                  |                                    | devtrack_automated_test.               |
++----------------------------------+------------------------------------+----------------------------------------+
+| Frontend Component Suite         | cd client && npm test              | Passed — 3 test files, 10 / 10 tests   |
+|                                  |                                    | passed in 9.81s (Vitest v5.1.2).       |
++----------------------------------+------------------------------------+----------------------------------------+
+| Frontend ESLint                  | cd client && npm run lint          | Passed — 0 errors, 0 warnings.         |
++----------------------------------+------------------------------------+----------------------------------------+
+| Frontend Production Build        | cd client && npm run build         | Passed — 2319 modules built in 2.37s.  |
++----------------------------------+------------------------------------+----------------------------------------+
+| Dependency Security Audits       | npm audit --omit=dev               | Passed — 0 vulnerabilities in both     |
+|                                  |                                    | server/ and client/.                   |
++----------------------------------+------------------------------------+----------------------------------------+
+| Live Browser E2E Verification    | Chrome DevTools against localhost  | Passed — verified unauth redirect,     |
+|                                  | (backend :5000 + Vite :5173)       | register + HttpOnly Set-Cookie, F5     |
+|                                  |                                    | refresh persistence, project/task/     |
+|                                  |                                    | issue CRUD, sort/search/reset, inline  |
+|                                  |                                    | updates, dashboard counts, profile     |
+|                                  |                                    | edit, logout guard, multi-user         |
+|                                  |                                    | isolation, and mobile 375x812 drawer   |
+|                                  |                                    | with 0 console errors. (Direct JS      |
+|                                  |                                    | DevTools evaluate_script call blocked  |
+|                                  |                                    | by user tool policy; cookie & storage  |
+|                                  |                                    | behavior verified via headers/code.)   |
++----------------------------------+------------------------------------+----------------------------------------+
 
-+-------------------------------+-------------------------------+----------------------------------------+
-| Check                         | Command                       | Actual Outcome                         |
-+-------------------------------+-------------------------------+----------------------------------------+
-| Backend API Integration Suite | cd server && npm test         | Passed — 11 tests, 1 suite, 11 passed, |
-|                               |                               | 0 failed, 0 skipped (6890.85ms suite   |
-|                               |                               | execution, 12336.75ms total duration)  |
-|                               |                               | against devtrack_automated_test.       |
-+-------------------------------+-------------------------------+----------------------------------------+
-| Frontend ESLint               | cd client && npm run lint     | Passed — eslint . exited with code 0   |
-|                               |                               | (0 errors, 0 warnings).                |
-+-------------------------------+-------------------------------+----------------------------------------+
-| Frontend Production Build     | cd client && npm run build    | Passed — vite build exited with code 0 |
-|                               |                               | in 7.15s, transforming 2315 modules    |
-|                               |                               | and producing dist/index.html,         |
-|                               |                               | dist/assets/index-NVg0jigr.css, and    |
-|                               |                               | dist/assets/index-BQHYodpM.js.         |
-+-------------------------------+-------------------------------+----------------------------------------+
-
-Scope & Honest Notes
-~~~~~~~~~~~~~~~~~~~~
-- Not automated in api.test.js: PUT /api/auth/profile, PUT /api/auth/password, express-rate-limit 429 threshold triggering, malformed JSON 400 bodies, and direct frontend React unit/component tests are not currently part of the automated test suite.
-- No code coverage tooling is configured: Coverage percentages are not measured or claimed.
+Note: No code coverage percentage instrumentation is configured or claimed.
