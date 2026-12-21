@@ -58,6 +58,11 @@ const Profile = () => {
       return;
     }
 
+    if (newPassword === currentPassword) {
+      setPasswordError("New password must be different from your current password.");
+      return;
+    }
+
     if (newPassword !== confirmPassword) {
       setPasswordError("New passwords do not match.");
       return;
@@ -99,7 +104,7 @@ const Profile = () => {
               <span className="break-all">{user?.email}</span>
             </p>
             {user?.createdAt && (
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-slate-500">
                 Member since {formatDate(user.createdAt)}
               </p>
             )}

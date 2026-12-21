@@ -1,26 +1,44 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import axios from "axios";
 import { Bug, Pencil, Plus, Search, Trash2 } from "lucide-react";
-import api, { getErrorMessage } from "../api/axios";
+import { getErrorMessage } from "../api/axios";
+import { issuesApi, projectsApi } from "../api/resources";
+import AlertBanner from "../components/AlertBanner";
 import Badge from "../components/Badge";
 import ConfirmModal from "../components/ConfirmModal";
 import IssueFormModal from "../components/IssueFormModal";
+import LoadingSpinner from "../components/LoadingSpinner";
+import Pagination from "../components/Pagination";
 import {
   ISSUE_SEVERITIES,
   ISSUE_STATUSES,
   formatDate,
 } from "../utils/formatters";
 
+const ISSUES_PAGE_SIZE = 10;
+const ISSUE_SORT_OPTIONS = [
+  { value: "createdAt:desc", label: "Newest first" },
+  { value: "createdAt:asc", label: "Oldest first" },
+  { value: "severity:desc", label: "Severity (Z–A)" },
+  { value: "title:asc", label: "Title (A–Z)" },
+];
+
 const Issues = () => {
   const [issues, setIssues] = useState([]);
+  const [pagination, setPagination] = useState(null);
   const [projects, setProjects] = useState([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
 
   const [search, setSearch] = useState("");
   const [projectFilter, setProjectFilter] = useState("");
   const [severityFilter, setSeverityFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [sortOption, setSortOption] = useState("createdAt:desc");
+  const [page, setPage] = useState(1);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingIssue, setEditingIssue] = useState(null);
@@ -33,36 +51,54 @@ const Issues = () => {
 
   useEffect(() => {
     let active = true;
-    api
-      .get("/projects")
-      .then(({ data }) => {
+    const controller = new AbortController();
+
+    projectsApi
+      .list(
+        { limit: 100, sortBy: "name", sortOrder: "asc" },
+        { signal: controller.signal }
+      )
+      .then((data) => {
         if (active) setProjects(data.projects || []);
       })
       .catch(() => {
         // Project filter list is optional if issues request also reports an error
+      })
+      .finally(() => {
+        if (active) setProjectsLoaded(true);
       });
+
     return () => {
       active = false;
+      controller.abort();
     };
   }, []);
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const params = {};
+        const [sortBy, sortOrder] = sortOption.split(":");
+        const params = {
+          page,
+          limit: ISSUES_PAGE_SIZE,
+          sortBy,
+          sortOrder,
+        };
         if (search.trim()) params.search = search.trim();
         if (projectFilter) params.project = projectFilter;
         if (severityFilter) params.severity = severityFilter;
         if (statusFilter) params.status = statusFilter;
 
-        const { data } = await api.get("/issues", { params });
+        const data = await issuesApi.list(params, { signal: controller.signal });
         if (active) {
           setError("");
           setIssues(data.issues || []);
+          setPagination(data.pagination || null);
         }
       } catch (err) {
-        if (active) {
+        if (active && !axios.isCancel(err)) {
           setError(getErrorMessage(err, "Failed to load issues"));
         }
       } finally {
@@ -73,16 +109,18 @@ const Issues = () => {
     return () => {
       active = false;
       clearTimeout(timer);
+      controller.abort();
     };
-  }, [search, projectFilter, severityFilter, statusFilter, refreshKey]);
+  }, [search, projectFilter, severityFilter, statusFilter, sortOption, page, refreshKey]);
 
   const handleStatusChange = async (issueId, status) => {
     setUpdatingId(issueId);
     try {
-      const { data } = await api.patch(`/issues/${issueId}/status`, { status });
+      const data = await issuesApi.updateStatus(issueId, status);
       setIssues((prev) =>
         prev.map((issue) => (issue._id === issueId ? data.issue : issue))
       );
+      setSuccessMessage(`Issue marked as "${status}".`);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to update issue status"));
     } finally {
@@ -94,9 +132,15 @@ const Issues = () => {
     if (!deletingIssue) return;
     setDeleteLoading(true);
     try {
-      await api.delete(`/issues/${deletingIssue._id}`);
-      setIssues((prev) => prev.filter((i) => i._id !== deletingIssue._id));
+      const deletedTitle = deletingIssue.title;
+      await issuesApi.remove(deletingIssue._id);
       setDeletingIssue(null);
+      setSuccessMessage(`Issue "${deletedTitle}" deleted successfully.`);
+      if (issues.length === 1 && page > 1) {
+        setPage((prev) => prev - 1);
+      } else {
+        reloadIssues();
+      }
     } catch (err) {
       setError(getErrorMessage(err, "Failed to delete issue"));
       setDeletingIssue(null);
@@ -111,9 +155,15 @@ const Issues = () => {
 
   return (
     <div className="space-y-6">
+      <AlertBanner
+        variant="success"
+        message={successMessage}
+        onDismiss={() => setSuccessMessage("")}
+      />
+
       {/* Search & Filter Bar */}
       <div className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-xs xl:flex-row xl:items-center xl:justify-between">
-        <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
@@ -121,7 +171,10 @@ const Issues = () => {
               name="search"
               type="text"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               placeholder="Search issues..."
               aria-label="Search issues"
               className="w-full rounded-lg border border-slate-300 py-2 pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
@@ -132,7 +185,10 @@ const Issues = () => {
             id="issue-project-filter"
             name="project"
             value={projectFilter}
-            onChange={(e) => setProjectFilter(e.target.value)}
+            onChange={(e) => {
+              setProjectFilter(e.target.value);
+              setPage(1);
+            }}
             aria-label="Filter by project"
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
           >
@@ -148,7 +204,10 @@ const Issues = () => {
             id="issue-severity-filter"
             name="severity"
             value={severityFilter}
-            onChange={(e) => setSeverityFilter(e.target.value)}
+            onChange={(e) => {
+              setSeverityFilter(e.target.value);
+              setPage(1);
+            }}
             aria-label="Filter by severity"
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
           >
@@ -164,7 +223,10 @@ const Issues = () => {
             id="issue-status-filter"
             name="status"
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => {
+              setStatusFilter(e.target.value);
+              setPage(1);
+            }}
             aria-label="Filter by status"
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
           >
@@ -175,9 +237,27 @@ const Issues = () => {
               </option>
             ))}
           </select>
+
+          <select
+            id="issue-sort-filter"
+            name="sort"
+            value={sortOption}
+            onChange={(e) => {
+              setSortOption(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Sort issues"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none"
+          >
+            {ISSUE_SORT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           {hasFilters && (
             <button
               type="button"
@@ -186,6 +266,7 @@ const Issues = () => {
                 setProjectFilter("");
                 setSeverityFilter("");
                 setStatusFilter("");
+                setPage(1);
               }}
               className="rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50"
             >
@@ -207,7 +288,7 @@ const Issues = () => {
         </div>
       </div>
 
-      {!loading && projects.length === 0 && (
+      {!loading && projectsLoaded && projects.length === 0 && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
           Create a project first before reporting issues.{" "}
           <Link to="/projects" className="font-semibold underline">
@@ -216,16 +297,15 @@ const Issues = () => {
         </div>
       )}
 
-      {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-          {error}
-        </div>
-      )}
+      <AlertBanner
+        variant="error"
+        message={error}
+        onRetry={reloadIssues}
+        onDismiss={() => setError("")}
+      />
 
       {loading ? (
-        <div className="flex min-h-[40vh] items-center justify-center">
-          <div className="h-8 w-8 animate-spin rounded-full border-3 border-indigo-600 border-t-transparent" />
-        </div>
+        <LoadingSpinner label="Loading issues..." />
       ) : issues.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-14 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-rose-50 text-rose-600">
@@ -408,13 +488,24 @@ const Issues = () => {
               </div>
             ))}
           </div>
+
+          <Pagination
+            pagination={pagination}
+            onPageChange={setPage}
+            loading={loading}
+          />
         </>
       )}
 
       <IssueFormModal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
-        onSaved={reloadIssues}
+        onSaved={(issue, action) => {
+          setSuccessMessage(
+            `Issue "${issue?.title || ""}" ${action === "updated" ? "updated" : "reported"} successfully.`
+          );
+          reloadIssues();
+        }}
         projects={projects}
         initialData={editingIssue}
       />
