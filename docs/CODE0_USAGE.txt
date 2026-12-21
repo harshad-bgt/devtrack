@@ -1,0 +1,116 @@
+Code0 Usage Documentation
+================================================================================
+
+This document records the use of Code0 during the development and review of DevTrack – Developer Project & Issue Management Platform, submitted for the Frigga Cloud Software Developer Intern assessment.
+
+Transparency Note
+--------------------------------------------------------------------------------
+
+Code0 was used for backend security and code-quality review. Its recommendations were treated as review suggestions, not automatically accepted as correct.
+
+The original Code0 review output was maintained separately from the repository. This document records the findings currently supported by that report and distinguishes them from subsequent independent verification.
+
+How AI Assistance Was Used
+--------------------------------------------------------------------------------
+
+- Scope: Targeted backend security, authentication, validation, error handling, ownership checks, and testing review.
+- Independent verification: Reviewed the relevant Express and Mongoose implementation and checked the automated backend tests.
+- Decision-making: Suggestions were evaluated against the existing implementation rather than blindly applying generated changes.
+- Testing: The backend test suite, frontend linting, and production build were subsequently executed as separate verification steps.
+
+Code0 Interactions
+--------------------------------------------------------------------------------
+
+Interaction 1 — Backend Security and Code Quality Review
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Original Task / Prompt
+
+A backend security and code-quality review was requested for the DevTrack application. The review covered authentication, authorization, validation, error handling, database operations, performance, and automated test coverage.
+
+Note: This is a description of the task, not a verbatim reproduction of the original prompt.
+
+Summary of Code0 Output
+
+The Code0 report examined the following areas:
+
+1. Authentication and security
+   - Reviewed JWT authentication and token expiration.
+   - Identified the use of tokenVersion for session invalidation.
+   - Reviewed password hashing and password-length validation.
+   - Identified authentication rate limiting on registration and login.
+   - Discussed the absence of refresh tokens and email verification.
+
+2. Input validation
+   - Reviewed project, task, issue, and user input validation.
+   - Checked enum restrictions and ObjectId validation.
+   - Reviewed text validation and regular-expression escaping.
+
+3. Authorization and ownership
+   - Reviewed user-specific project, task, and issue access.
+   - Examined project ownership validation.
+   - Reviewed cascade deletion of related tasks and issues.
+
+4. Error handling
+   - Reviewed invalid JSON handling, Mongoose validation errors, cast errors, and server-side error responses.
+   - Examined environment-variable validation during server startup.
+
+5. Performance and database operations
+   - Reviewed database indexes, dashboard aggregation, population limits, and recent-item limits.
+
+6. Testing
+   - Identified a missing explicit test for token invalidation after a password change.
+   - Reviewed existing logout invalidation and other validation and edge-case tests.
+
+How Suggestions Were Independently Verified
+
+The following source files were inspected:
+
+- server/src/app.js
+- server/src/routes/authRoutes.js
+- server/src/controllers/authController.js
+- server/src/middleware/authMiddleware.js
+- server/src/utils/validators.js
+- server/src/models/User.js
+- server/src/models/Project.js
+- server/src/models/Task.js
+- server/src/models/Issue.js
+- server/tests/api.test.js
+
+Independent verification included:
+
+- Checking authentication and tokenVersion implementation across controllers, middleware, and models.
+- Inspecting ownership checks and cascade deletion in backend controllers.
+- Reviewing validation and error-handling implementation against Express 5 and Mongoose 9 behavior.
+- Inspecting server/tests/api.test.js to confirm which scenarios are currently automated.
+
+Decision (Accepted / Rejected / Modified)
+
+The Code0 output was accepted as a review reference, not as unquestioned proof that every finding was correct.
+
+The existing authentication, validation, ownership, and error-handling mechanisms were cross-checked against the implementation.
+
+Potential improvements, including an explicit password-change token-invalidation test, were identified for further consideration.
+
+The report's repeated checklist entries and findings that were not adequately supported by evidence were not treated as confirmed defects.
+
+Actual Outcome
+
+- Existing authentication, validation, and ownership mechanisms were verified against the codebase and documented in docs/SECURITY.txt.
+- The missing explicit password-change token-invalidation test was recorded as an unimplemented test gap in docs/TESTING.txt and docs/KNOWN_LIMITATIONS.txt, without claiming that Code0 modified the code or implemented the test.
+
+Subsequent Repository Verification (Independent of Code0)
+--------------------------------------------------------------------------------
+
+The following checks were executed independently of Code0 to validate the repository state and are not Code0-generated results:
+
+- Backend automated test suite (cd server && npm test): 11 passed, 0 failed (node --test tests/*.test.js against devtrack_automated_test).
+- Frontend ESLint (cd client && npm run lint): passed with 0 errors and 0 warnings.
+- Frontend production build (cd client && npm run build): passed cleanly.
+
+Conclusion
+--------------------------------------------------------------------------------
+
+Code0 was used as an assistance tool for one targeted backend security and code-quality review (Interaction 1). Its output was evaluated against the actual application implementation rather than treated as automatically correct.
+
+Only this genuinely conducted interaction supported by the saved Code0 report is included; no artificial interactions were added.

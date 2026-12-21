@@ -1,0 +1,33 @@
+DevTrack Known Limitations & Roadmap
+================================================================================
+
+This document separates current implementation limitations, features intentionally excluded for assessment scope, and recommended future improvements.
+
+1. Current Limitations
+--------------------------------------------------------------------------------
+
+- Token Storage in localStorage: JWTs are persisted in browser localStorage (devtrack_token) for straightforward SPA integration. While convenient, localStorage can be read by JavaScript if an XSS vulnerability were introduced, whereas HttpOnly cookies cannot be accessed via client scripts.
+- Account-Wide tokenVersion Invalidation: Because tokenVersion is stored as a single integer on each User document, logging out or changing a password invalidates all active tokens for that user across all tabs/devices rather than tracking individual device sessions.
+- In-Memory Rate Limiter: authLimiter (express-rate-limit in server/src/routes/authRoutes.js) uses the default in-memory store. Counters reset when the Node process restarts and are not shared across multiple server replicas.
+- Single-User Profile Avatar: User.avatar is defined in the schema (default: "") and returned in user payloads, but no file upload or avatar editing UI is implemented; the UI displays user initials instead.
+- Automated Test Scope: server/tests/api.test.js covers 11 backend integration scenarios (health, auth, project/task/issue CRUD, dashboard, ownership isolation, cascade delete, logout invalidation). Profile update (PUT /api/auth/profile), password change (PUT /api/auth/password), rate-limit 429 responses, and automated frontend component unit tests (e.g., Vitest / React Testing Library) are not yet automated.
+- Desktop Screenshots Only: docs/screenshots/ captures the 6 core routes at 1280x800 desktop resolution; mobile drawer screenshots are not stored in the repository.
+
+2. Deliberately Excluded Features
+--------------------------------------------------------------------------------
+
+To keep DevTrack focused, readable, and free of unnecessary complexity for an internship assessment:
+
+- Team collaboration, shared project memberships, and role-based access control (RBAC)
+- Real-time updates via WebSockets, live chat, or presence indicators
+- Email verification, SMTP password-reset links, and OAuth social logins
+- Payment or subscription billing systems
+- Redux or heavy third-party component/charting libraries
+
+3. Future Improvements
+--------------------------------------------------------------------------------
+
+- Cookie-Based Refresh Tokens: Store short-lived access tokens in memory and refresh tokens in HttpOnly, Secure, SameSite cookies with per-session revocation records.
+- Redis Rate-Limit Store: Back express-rate-limit with Redis for multi-instance production deployments.
+- Expanded Automated Testing: Add backend tests for profile/password updates and rate-limit responses, plus React component tests using Vitest and React Testing Library.
+- Collaboration & Reporting: Support project member invitations, task comments, overdue due-date reminders, and CSV/JSON project exports.

@@ -1,0 +1,442 @@
+DevTrack — Final Code Quality, Security & Testing Assessment
+================================================================================
+
+- Repository: https://github.com/harshad-bgt/devtrack
+- Scope: Read-only technical audit of backend (server/), frontend (client/), automated tests (server/tests/api.test.js), and existing documentation (README.md, docs/*.txt)
+- Runtime Environment Observed: Node.js v24.20.0, Vite v8.4.4, Mongoose ^9.13.6, Express ^5.3.0, React ^19.3.1
+- Assessment Constraints: No application source code, test files, configuration files, or existing documentation were modified during this audit.
+
+1. Executive Summary
+--------------------------------------------------------------------------------
+
+DevTrack is a cleanly structured, internship-ready three-tier MERN application for managing projects, tasks, and bugs/issues under per-user authentication and ownership boundaries. Both the server and client tiers reflect iterative hardening completed after the repository's earliest review: server-side JWT revocation via tokenVersion, express-rate-limit on public authentication endpoints, centralized validation helpers, ReDoS-safe search filtering (escapeRegex), batched $group dashboard/project aggregations, responsive mobile overflow fixes, and unique DOM accessibility IDs are all implemented directly in the current codebase.
+
+Live execution during this assessment confirmed:
+- Backend syntax & integration tests (server/): All .js files in server/src and server/tests passed node --check, and 11 / 11 automated API tests passed (0 failed, 0 skipped) in 6624.90ms against MongoDB database devtrack_automated_test.
+- Frontend static analysis & production bundle (client/): ESLint (eslint .) passed with 0 errors and 0 warnings, and vite build transformed 2315 modules into dist/ in 6.24s.
+
+At the same time, this assessment explicitly separates implemented controls from automated test coverage and documents realistic architectural trade-offs that remain:
+- Several implemented endpoints and guards (PUT /api/auth/profile, PUT /api/auth/password, post-password-change JWT invalidation, authLimiter 429 throttling, individual task/issue PUT/DELETE routes, malformed JSON 400, and GET /api/projects/:id nested payloads) have no automated assertions in server/tests/api.test.js, and the frontend has no automated unit/component or E2E test suite.
+- Architectural trade-offs appropriate for a single-assessment MERN app remain documented: JWT persistence in browser localStorage, a single user-wide tokenVersion counter rather than per-session tokens, in-memory rate-limit state, unpaginated list endpoints, non-transactional cascade deletion, JS Date rollover behavior in parseOptionalDate, and shared-cluster test DB naming dependencies.
+
+Summary Comparison Against Earlier Reviews & Audits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
++--------------------------+------------------------------------------------------------------------+
+| Finding Category         | Findings & Verification Status                                         |
++--------------------------+------------------------------------------------------------------------+
+| Already Handled          | Server-side JWT invalidation on logout (logoutUser, tokenVersion,      |
+|                          | protect); tokenVersion bump + refreshed JWT on password change         |
+|                          | (changePassword); rate limiting on /register & /login (authLimiter);   |
+|                          | bcryptjs hashing (cost 12) & select: false password hiding; strict     |
+|                          | per-user { _id, user } scoping & verifyOwnedProject; deleteProject     |
+|                          | cascade cleanup; escapeRegex search sanitization; global error         |
+|                          | normalization (400 / opaque 500) & startup env checks (startServer);   |
+|                          | updated Node.js v20.19.0+ prerequisite; unique desktop/mobile          |
+|                          | accessibility IDs & mobile overflow fixes.                             |
++--------------------------+------------------------------------------------------------------------+
+| Confirmed Issues         | JWT stored in localStorage (TOKEN_STORAGE_KEY); single account-wide    |
+|                          | tokenVersion invalidates all sessions simultaneously; authLimiter      |
+|                          | relies on process-local memory and excludes PUT /api/auth/password;    |
+|                          | getProjects, getProjectById, getTasks, and getIssues lack pagination;  |
+|                          | deleteProject cascade uses Promise.all without a MongoDB transaction;  |
+|                          | changePassword permits reusing currentPassword; parseOptionalDate      |
+|                          | allows JS date rollover (e.g., 2026-02-30); unrecognized filter query  |
+|                          | params (status, priority, severity) are silently ignored;              |
+|                          | shared-cluster devtrack_automated_test naming cannot safely run        |
+|                          | concurrently.                                                          |
++--------------------------+------------------------------------------------------------------------+
+| Testing Gaps             | PUT /api/auth/profile; PUT /api/auth/password & pre-change JWT         |
+|                          | rejection; authLimiter 429; GET /api/projects/:id owner response;      |
+|                          | PUT /api/tasks/:id, DELETE /api/tasks/:id, PUT /api/issues/:id,        |
+|                          | DELETE /api/issues/:id; cross-user verifyOwnedProject checks on        |
+|                          | POST /api/issues and PUT project reassignment; escapeRegex             |
+|                          | metacharacters; malformed JSON 400 & unmatched 404; automated frontend |
+|                          | tests; code coverage reporting.                                        |
++--------------------------+------------------------------------------------------------------------+
+| Optional Recommendations | Add changePassword, updateProfile, 429, and task/issue PUT/DELETE      |
+|                          | tests to api.test.js; enforce newPassword !== currentPassword; add     |
+|                          | strict calendar-date checks or ISO regex in parseOptionalDate; add     |
+|                          | pagination query parameters (page, limit) on collection endpoints;     |
+|                          | wrap deleteProject in a Mongoose transaction if deploying to replica   |
+|                          | sets; migrate client auth to HttpOnly refresh cookies if moving beyond |
+|                          | internship scope.                                                      |
++--------------------------+------------------------------------------------------------------------+
+| Incorrect / Unsupported  | Earlier claim that logout only deletes the token client-side without   |
+|                          | server invalidation (false/outdated — logoutUser and protect now       |
+|                          | invalidate prior JWTs via tokenVersion, verified by test #11). Earlier |
+|                          | framing attributing the passing tests and frontend build to Code0      |
+|                          | (unsupported — docs/CODE0_USAGE.txt rightly notes these were           |
+|                          | independent repository verification runs, not Code0 execution).        |
+|                          | Earlier Node v18 compatibility note (outdated — replaced by            |
+|                          | Node >= 20.19.0 for Vite 8 / Mongoose 9 / ESLint 10).                  |
++--------------------------+------------------------------------------------------------------------+
+
+2. Project Architecture
+--------------------------------------------------------------------------------
+
+DevTrack is organized into two decoupled npm packages plus documentation:
+
+- Backend (server/): ESM ("type": "module") REST API built on Express 5.3.0 and Mongoose 9.13.6.
+  - App vs. Server Decoupling: server/src/app.js (../server/src/app.js) builds and exports app with middleware, route mounts, 404 fallback, and centralized error handler without calling .listen(). server/src/server.js (../server/src/server.js) defines startServer(), validates environment variables (MONGODB_URI, JWT_SECRET), invokes connectDB() in server/src/config/db.js (../server/src/config/db.js), and binds PORT (5000 default). This cleanly enables server/tests/api.test.js to run app.listen(0) on an ephemeral OS port.
+  - Middleware & Routing: Modular route definitions under server/src/routes/ (authRoutes.js, projectRoutes.js, taskRoutes.js, issueRoutes.js, dashboardRoutes.js) delegate business logic to server/src/controllers/ and shared helpers in server/src/utils/validators.js (../server/src/utils/validators.js).
+- Frontend (client/): React 19.3.1 + Vite 8.4.3 + Tailwind CSS 4.3.5 SPA using React Router 7.18.8.
+  - HTTP & Session Layer: client/src/api/axios.js (../client/src/api/axios.js) attaches Authorization: Bearer tokens from localStorage and broadcasts "devtrack:unauthorized" on unexpected 401 responses. client/src/context/AuthContext.jsx (../client/src/context/AuthContext.jsx) wraps app routes (App.jsx) via AuthProvider and useAuth, validating persisted tokens on load via GET /api/auth/me.
+  - Guards & Views: GuestRoute.jsx (../client/src/components/GuestRoute.jsx) and ProtectedRoute.jsx (../client/src/components/ProtectedRoute.jsx) enforce navigation guards cleanly; Layout.jsx (../client/src/components/Layout.jsx) renders the responsive sidebar/drawer and user header across pages (Dashboard, Projects, ProjectDetails, Tasks, Issues, Profile).
+- Database (MongoDB Atlas): Four Mongoose models (User, Project, Task, Issue) map to users, projects, tasks, and issues collections with indexed user and project ObjectId references.
+
+Note on documentation alignment: docs/ARCHITECTURE.txt and docs/DATABASE_DESIGN.txt accurately reflect the implemented modules, schemas, and request lifecycle observed in code.
+
+3. Security Assessment
+--------------------------------------------------------------------------------
+
+Implemented Security Controls
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
++-------------------------+----------------------------------+------------------------------------------+
+| Control                 | Implementation Location          | Verified Behavior                        |
++-------------------------+----------------------------------+------------------------------------------+
+| HTTP Security Headers   | server/src/app.js                | Applies standard Helmet headers globally |
+|                         | (app.use(helmet()))              | before routes.                           |
++-------------------------+----------------------------------+------------------------------------------+
+| Strict CORS Policy      | server/src/app.js (cors(...))    | Restricts origin to                      |
+|                         |                                  | process.env.CLIENT_URL ||                |
+|                         |                                  | "http://localhost:5173" with             |
+|                         |                                  | credentials: true.                       |
++-------------------------+----------------------------------+------------------------------------------+
+| Payload Size Limit      | server/src/app.js                | Caps incoming JSON bodies at 10kb,       |
+|                         | (express.json({ limit: "10kb"    | reducing payload-flood risk.             |
+|                         | }))                              |                                          |
++-------------------------+----------------------------------+------------------------------------------+
+| Auth Brute-Force        | server/src/routes/authRoutes.js  | Limits POST /api/auth/register and       |
+| Limiting                | (authLimiter)                    | POST /api/auth/login to 25 requests per  |
+|                         |                                  | 15 minutes per IP (draft-8 headers,      |
+|                         |                                  | JSON 429).                               |
++-------------------------+----------------------------------+------------------------------------------+
+| Password Hashing &      | server/src/controllers/          | Hashes passwords with bcryptjs (12       |
+| Suppression             | authController.js (registerUser, | rounds), sets select: false on           |
+|                         | changePassword, formatUser),     | User.password, explicitly projects       |
+|                         | server/src/models/User.js        | +password only during loginUser and      |
+|                         | (userSchema)                     | changePassword, and strips sensitive     |
+|                         |                                  | fields via formatUser.                   |
++-------------------------+----------------------------------+------------------------------------------+
+| Safe Regex Construction | server/src/utils/validators.js   | Escapes special regex metacharacters     |
+|                         | (escapeRegex, buildSearchFilter) | ([.*+?^${}()|[\]\\]) before constructing |
+|                         |                                  | new RegExp(..., "i").                    |
++-------------------------+----------------------------------+------------------------------------------+
+| Sanitized Error         | server/src/app.js global error   | Maps malformed JSON (SyntaxError),       |
+| Responses               | middleware, controller catch     | Mongoose ValidationError, and CastError  |
+|                         | blocks                           | to 400; returns generic "Internal server |
+|                         |                                  | error" (or generic endpoint-level 500    |
+|                         |                                  | strings) without leaking stack traces or |
+|                         |                                  | DB internals.                            |
++-------------------------+----------------------------------+------------------------------------------+
+| Secret & Environment    | .gitignore, client/.gitignore,   | .env, .env.* (except !.env.example),     |
+| Hygiene                 | server/src/server.js             | node_modules/, and dist/ are verified    |
+|                         | (startServer)                    | ignored via git check-ignore;            |
+|                         |                                  | startServer() exits 1 if MONGODB_URI or  |
+|                         |                                  | JWT_SECRET is absent.                    |
++-------------------------+----------------------------------+------------------------------------------+
+
+Confirmed Security Findings & Reassessment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+1. localStorage JWT Storage (client/src/api/axios.js -> TOKEN_STORAGE_KEY, client/src/context/AuthContext.jsx) — Confirmed Architectural Trade-Off (Reassessed vs docs/SECURITY.txt)
+   - Tokens are readable by any same-origin script (localStorage.getItem("devtrack_token")). While React JSX auto-escaping prevents typical HTML injection and DevTrack does not render raw HTML (dangerouslySetInnerHTML), an XSS vulnerability or compromised third-party script would expose the bearer token.
+2. Process-Local In-Memory Rate Limiter & Unthrottled PUT /api/auth/password (server/src/routes/authRoutes.js -> authLimiter) — Confirmed Issue (Refined Finding)
+   - authLimiter uses the default in-memory store, which resets on server restart and does not coordinate across multiple instances.
+   - Additionally, authLimiter protects /register and /login, whereas PUT /api/auth/password (changePassword) verifies currentPassword without route-level rate limiting beyond protect().
+3. Optional Password Reuse Check (server/src/controllers/authController.js -> changePassword) — Confirmed Minor Issue
+   - changePassword verifies currentPassword and newPassword length (8..128), but does not reject newPassword === currentPassword.
+4. HTTPS / Reverse Proxy Trust Header Note (server/src/app.js) — Confirmed Deployment Consideration
+   - app.js does not configure app.set("trust proxy", 1). Behind a reverse proxy in production, express-rate-limit would key off the proxy IP rather than the client X-Forwarded-For IP unless trust proxy is configured.
+
+4. Authentication Assessment
+--------------------------------------------------------------------------------
+
+Authentication is implemented across server/src/controllers/authController.js (../server/src/controllers/authController.js), server/src/middleware/authMiddleware.js (../server/src/middleware/authMiddleware.js), server/src/utils/generateToken.js (../server/src/utils/generateToken.js), and server/src/models/User.js (../server/src/models/User.js).
+
+Verified Flow & Controls
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Registration (registerUser): Validates name (2–50 chars), normalizes email (trim().toLowerCase()), validates against EMAIL_REGEX, enforces string passwords (8–128 chars), checks duplicate email and handles race-condition MongoDB 11000 errors with HTTP 409, hashes password with cost 12, initializes tokenVersion: 0, and issues a signed 7d JWT ({ userId, tokenVersion }).
+- Login (loginUser): Requires non-empty string email and password, queries User.findOne({ email: normalizedEmail }).select("+password"), compares via bcrypt.compare, and returns a uniform 401 "Invalid email or password" on either unknown email or password mismatch (preventing user enumeration).
+- Protected Route Guard (protect):
+  - Rejects missing or non-Bearer  headers with 401.
+  - Fails with 500 if process.env.JWT_SECRET is missing.
+  - Verifies signature & 7d expiration via jwt.verify, fetches User.findById(decoded.userId).select("-password"), and checks (decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0) (returning 401 "Session expired. Please log in again." on mismatch).
+- Logout (logoutUser) & Password Change (changePassword) — Reassessment of Earliest Audit:
+  - Earlier review claim (outdated): Initial project feedback observed that POST /api/auth/logout returned 200 without server-side JWT revocation.
+  - Current verified implementation: logoutUser parses an optional Bearer token; when valid and matching the user's current tokenVersion, it increments user.tokenVersion and persists it to MongoDB before returning 200. Invalid/expired tokens sent to /logout are caught silently so the endpoint remains idempotent and client logout (AuthContext.logout) always removes devtrack_token from localStorage. Similarly, changePassword increments user.tokenVersion and issues a fresh JWT so the active session continues while older tokens are revoked.
+  - Limitation of tokenVersion design: Because tokenVersion is a single counter per User document rather than a per-session identifier, logging out or changing password on one device invalidates tokens on all devices for that account simultaneously.
+
+5. API Validation Assessment
+--------------------------------------------------------------------------------
+
+Input validation is split between server/src/utils/validators.js (../server/src/utils/validators.js), individual controllers, Mongoose schemas, and the global error handler in server/src/app.js (../server/src/app.js).
+
+Strengths Observed
+~~~~~~~~~~~~~~~~~~
+
+- Express 5 Undefined Body Safety: Every mutation controller guards req.body || {} (registerUser, loginUser, updateProfile, changePassword, createProject, updateProject, createTask, updateTask, updateTaskStatus, createIssue, updateIssue, updateIssueStatus) so empty request bodies do not throw TypeError on destructuring.
+- Strict String, Length & Enum Checks:
+  - validateTextField checks typeof value === "string", trims, enforces required and [min, max] lengths cleanly (Project.name 2..100, Task.title/Issue.title 2..150, descriptions <= 1000 / <= 1500). Note: if required: false and whitespace-only "   " is submitted, trimmed === "" clears the field without tripping min (trimmed.length > 0 && trimmed.length < min), which is reasonable for clearing optional text fields.
+  - validateEnumField restricts values strictly to schema constants (PROJECT_STATUSES, PROJECT_PRIORITIES, TASK_STATUSES, TASK_PRIORITIES, ISSUE_SEVERITIES, ISSUE_STATUSES).
+- ObjectId & Relational Checks: Every :id handler (getProjectById, updateProject, deleteProject, getTaskById, updateTask, updateTaskStatus, deleteTask, getIssueById, updateIssue, updateIssueStatus, deleteIssue) and ?project= query filter checks isValidObjectId(...) up front and returns HTTP 400 instead of letting Mongo cast errors leak or crash.
+- Timeline Integrity (createProject, updateProject): Rejects projects where deadline < startDate (400 "Deadline cannot be earlier than start date"), validating against the merged final startDate and deadline on partial PUT updates as well.
+- Global Error Normalization (server/src/app.js): Catches malformed JSON (SyntaxError with status: 400 -> 400 "Invalid JSON payload"), ValidationError (400), and CastError (400).
+
+Validation Gaps / Edge Cases Found
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+1. JS Date Rollover in parseOptionalDate (server/src/utils/validators.js):
+   - parseOptionalDate uses new Date(value) and checks Number.isNaN(parsed.getTime()). Non-existent calendar dates such as "2026-02-30" silently normalize in V8/JS to "2026-03-02" instead of returning HTTP 400.
+2. Unrecognized Filter Query Parameters Silently Ignored (getProjects, getTasks, getIssues):
+   - While an invalid ?project=badid filter returns HTTP 400 ("Invalid project filter ID"), an unrecognized ?status=Bogus, ?priority=Urgent, or ?severity=Extreme is silently ignored because each list controller checks if (status && ALLOWED.includes(status)) filter.status = status; without returning 400. Consistent API clients rarely trigger this via UI dropdowns, but automated API callers get an unfiltered 200 rather than a 400 validation error.
+3. GET /api/projects, /api/tasks, /api/issues, and /api/projects/:id Lack Pagination:
+   - All matching records for the authenticated user are returned in a single array (find(filter).sort(...)). Fine for internship/small team scale; risks large payloads as record counts grow.
+
+6. Authorization and Data Isolation Assessment
+--------------------------------------------------------------------------------
+
+Authorization relies on uniform authentication middleware (router.use(protect) in projectRoutes.js, taskRoutes.js, issueRoutes.js, and protect in authRoutes.js private routes & dashboardRoutes.js) paired with database-level ownership scoping:
+
+- Single-Record & List Scoping:
+  - projectController.js (getProjects, getProjectById, updateProject, deleteProject), taskController.js (getTasks, getTaskById, updateTask, updateTaskStatus, deleteTask), issueController.js (getIssues, getIssueById, updateIssue, updateIssueStatus, deleteIssue), and dashboardController.js (getDashboardStats) scope every query, aggregation $match, and mutation filter with user: req.user._id.
+  - Accessing another user's valid resource ObjectId returns HTTP 404 ("<Resource> not found"), avoiding existence leakage (403 vs 404 enumeration).
+- Cross-Reference Ownership (verifyOwnedProject in server/src/utils/validators.js):
+  - createTask, updateTask (when project is supplied), createIssue, and updateIssue (when project is supplied) validate that the target project ID exists and belongs to req.user._id before writing. A user cannot attach a task or issue to another user's project.
+- Batched Metrics Ownership (attachProjectMetrics in server/src/utils/validators.js):
+  - Filters both Task.aggregate and Issue.aggregate by $match: { user: userId, project: { $in: projectIds } }.
+- Cascade Deletion Consistency (deleteProject in server/src/controllers/projectController.js):
+  - Executes Project.findOneAndDelete({ _id: id, user: req.user._id }) and then Promise.all([Task.deleteMany({ project: project._id, user: req.user._id }), Issue.deleteMany({ project: project._id, user: req.user._id })]).
+  - Finding: Not wrapped in a Mongoose ClientSession transaction (unlike multi-document ACID transactions, which also require a MongoDB replica set configuration). If the Node process crashed immediately after Project.findOneAndDelete and before Promise.all, orphaned tasks/issues could theoretically remain for the deleted project ID.
+
+7. Automated Testing Results
+--------------------------------------------------------------------------------
+
+All verification commands below were executed directly against the current unmodified repository during this assessment.
+
+A. Backend Syntax Checks & API Integration Suite
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Executed Commands (working directory D:\MERN\devtrack\server):
+  - Syntax check: node --check on every .js file under server/src and server/tests
+  - Test runner: npm test (node --test tests/*.test.js)
+- Observed Results (exit code 0):
+  - Syntax check passed across all files with zero errors.
+  - Integration suite (DevTrack API Integration Tests, 5486.9688ms suite / 6624.9013ms total runtime):
+    - 11 / 11 tests passed, 0 failed, 0 skipped, 0 cancelled, 0 todo.
+
++----+----------------------------------------------------------------------+--------+----------+
+| #  | Executed Test Case (server/tests/api.test.js)                        | Status | Duration |
++----+----------------------------------------------------------------------+--------+----------+
+| 1  | GET /api/health returns healthy database status                      | Pass   | 70.91ms  |
+| 2  | rejects unauthenticated requests to protected routes                 | Pass   | 54.39ms  |
+| 3  | registers a new user, hides password, and rejects duplicate emails   | Pass   | 986.54ms |
+| 4  | logs in valid credentials and rejects invalid credentials            | Pass   | 655.44ms |
+| 5  | supports project CRUD and validates dates                            | Pass   | 549.39ms |
+| 6  | supports task CRUD, status patch, and filtering                      | Pass   | 471.46ms |
+| 7  | supports issue CRUD, status patch, and filtering                     | Pass   | 432.72ms |
+| 8  | computes real MongoDB dashboard stats                                | Pass   | 417.01ms |
+| 9  | enforces user ownership isolation across projects, tasks, and issues | Pass   | 392.43ms |
+| 10 | cascade deletes project tasks and issues when a project is deleted   | Pass   | 238.67ms |
+| 11 | invalidates JWT on logout                                            | Pass   | 139.64ms |
++----+----------------------------------------------------------------------+--------+----------+
+
+B. Frontend Lint & Production Build
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Executed Commands (working directory D:\MERN\devtrack\client):
+  - npm run lint (eslint .)
+  - npm run build (vite build)
+- Observed Results (exit code 0, total duration 19s):
+  - ESLint completed cleanly (0 errors, 0 warnings).
+  - Vite v8.4.4 transformed 2315 modules and built production assets in 6.24s:
+    - dist/index.html (0.50 kB | gzip 0.33 kB)
+    - dist/assets/index-NVg0jigr.css (30.40 kB | gzip 6.30 kB)
+    - dist/assets/index-BQHYodpM.js (413.97 kB | gzip 120.56 kB)
+
+C. Git Hygiene & Ignore Verification
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Verified via git check-ignore -v that .gitignore / client/.gitignore exclude server/.env, client/.env, server/node_modules, client/node_modules, and client/dist.
+- Confirmed via git diff --name-only that zero source files in server/ or client/ have uncommitted edits (only documentation files README.md and docs/*.md from the documentation preparation phase are uncommitted).
+
+8. Test Coverage and Remaining Gaps
+--------------------------------------------------------------------------------
+
+To avoid conflating implemented code with tested code, the matrix below distinguishes every implemented endpoint/feature against what server/tests/api.test.js actually executes:
+
++--------------------+------------------------------+--------------+------------------------------------+
+| Area               | Implemented Behavior         | Covered by   | Exact Gap in                       |
+|                    |                              | Automated    | server/tests/api.test.js / Repo    |
+|                    |                              | Tests?       |                                    |
++--------------------+------------------------------+--------------+------------------------------------+
+| Root & Health      | GET /, GET /api/health       | Partial      | GET /api/health is tested; GET /   |
+|                    |                              |              | welcome route is not tested.       |
++--------------------+------------------------------+--------------+------------------------------------+
+| Auth Register &    | POST /api/auth/register,     | Partial      | Register, password suppression,    |
+| Login              | POST /api/auth/login +       |              | duplicate 409, valid login, and    |
+|                    | authLimiter (429)            |              | 401 invalid password are tested.   |
+|                    |                              |              | Missing: authLimiter 429 test;     |
+|                    |                              |              | malformed email 400 / short        |
+|                    |                              |              | password < 8 / missing field 400   |
+|                    |                              |              | tests.                             |
++--------------------+------------------------------+--------------+------------------------------------+
+| Profile & Password | GET /api/auth/me,            | Partial      | Only GET /api/auth/me is tested.   |
+|                    | PUT /api/auth/profile,       |              | Missing: PUT /api/auth/profile,    |
+|                    | PUT /api/auth/password       |              | PUT /api/auth/password, verifying  |
+|                    |                              |              | incorrect currentPassword 401, and |
+|                    |                              |              | verifying pre-password-change JWT  |
+|                    |                              |              | fails with 401 (tokenVersion       |
+|                    |                              |              | invalidation after password        |
+|                    |                              |              | update).                           |
++--------------------+------------------------------+--------------+------------------------------------+
+| Logout             | POST /api/auth/logout        | Yes          | Tested in #11 (post-logout         |
+|                    |                              |              | GET /api/auth/me fails with 401).  |
++--------------------+------------------------------+--------------+------------------------------------+
+| Projects           | GET, POST, GET /:id,         | Partial      | POST (bad dates 400 + 201),        |
+|                    | PUT /:id, DELETE /:id + date |              | filtered GET, PUT /:id, invalid ID |
+|                    | rule                         |              | 400, non-owner 404                 |
+|                    |                              |              | (GET/PUT/DELETE), and cascade      |
+|                    |                              |              | DELETE /:id are tested. Missing:   |
+|                    |                              |              | Owner GET /api/projects/:id        |
+|                    |                              |              | verifying nested tasks & issues    |
+|                    |                              |              | arrays and computed counts.        |
++--------------------+------------------------------+--------------+------------------------------------+
+| Tasks              | GET, POST, GET /:id,         | Partial      | POST, PATCH /:id/status, filtered  |
+|                    | PUT /:id, PATCH /:id/status, |              | GET, cross-user POST, non-owner    |
+|                    | DELETE /:id                  |              | GET /:id (404), and cascade        |
+|                    |                              |              | cleanup 404 are tested. Missing:   |
+|                    |                              |              | Owner GET /api/tasks/:id,          |
+|                    |                              |              | PUT /api/tasks/:id (including      |
+|                    |                              |              | cross-user project reassignment    |
+|                    |                              |              | rejection), direct                 |
+|                    |                              |              | DELETE /api/tasks/:id, and invalid |
+|                    |                              |              | status/priority 400.               |
++--------------------+------------------------------+--------------+------------------------------------+
+| Issues             | GET, POST, GET /:id,         | Partial      | POST, PATCH /:id/status, filtered  |
+|                    | PUT /:id, PATCH /:id/status, |              | GET, non-owner GET /:id (404), and |
+|                    | DELETE /:id                  |              | cascade cleanup 404 are tested.    |
+|                    |                              |              | Missing: Owner GET /api/issues/:id,|
+|                    |                              |              | PUT /api/issues/:id, direct        |
+|                    |                              |              | DELETE /api/issues/:id, cross-user |
+|                    |                              |              | POST /api/issues rejection, and    |
+|                    |                              |              | invalid severity/status 400.       |
++--------------------+------------------------------+--------------+------------------------------------+
+| Dashboard          | GET /api/dashboard           | Yes          | Tested in #8 (totalProjects,       |
+|                    |                              |              | totalTasks, completedTasks,        |
+|                    |                              |              | completionRate, resolvedIssues);   |
+|                    |                              |              | recentProjects, recentTasks,       |
+|                    |                              |              | recentIssues details not           |
+|                    |                              |              | individually asserted.             |
++--------------------+------------------------------+--------------+------------------------------------+
+| Error Middleware & | Invalid JSON 400, 404        | No           | None of invalid JSON body          |
+| Helpers            | unknown route, escapeRegex   |              | (SyntaxError -> 400), unmatched    |
+|                    |                              |              | route 404, or regex-metacharacter  |
+|                    |                              |              | search (C++, (test)) have          |
+|                    |                              |              | automated assertions.              |
++--------------------+------------------------------+--------------+------------------------------------+
+| Frontend Suite     | React 19 UI workflows & auth | No           | No unit, component (Vitest/RTL),   |
+|                    | persistence                  |              | or automated E2E suite exists in   |
+|                    |                              |              | client/. Only eslint and           |
+|                    |                              |              | vite build are automated.          |
++--------------------+------------------------------+--------------+------------------------------------+
+| Test Independence  | Test suite structure         | Observation  | api.test.js shares module-scoped   |
+|                    |                              |              | tokenA, tokenB, projectId, taskId, |
+|                    |                              |              | issueId sequentially across the 11 |
+|                    |                              |              | it(...) blocks; individual tests   |
+|                    |                              |              | cannot run in isolation without    |
+|                    |                              |              | running prior tests.               |
++--------------------+------------------------------+--------------+------------------------------------+
+
+Comparison with docs/CODE0_USAGE.txt and docs/TESTING.txt: Earlier documentation accurately flagged the missing password-change token-invalidation test, PUT /api/auth/profile, rate-limit 429, malformed JSON 400, and absence of frontend tests. This assessment adds the more granular findings that direct PUT /api/tasks/:id, DELETE /api/tasks/:id, PUT /api/issues/:id, DELETE /api/issues/:id, owner GET /api/projects/:id, and cross-user POST /api/issues are also absent from api.test.js (and confirms no code coverage tool is configured).
+
+9. Database Isolation Assessment
+--------------------------------------------------------------------------------
+
+Reviewed server/tests/api.test.js (../server/tests/api.test.js) (lines 1–82) and server/.env.example (../server/.env.example):
+
+Code (js):
+  const TEST_URI = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI;
+  const TEST_DB_NAME = "devtrack_automated_test";
+  ...
+  await mongoose.connect(TEST_URI, { dbName: TEST_DB_NAME });
+
+Protections Currently in Place
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1. Explicit dbName Override: Even when TEST_MONGODB_URI is unset and TEST_URI falls back to MONGODB_URI, Mongoose connects with { dbName: "devtrack_automated_test" }, separating test collections (users, projects, tasks, issues) from the primary devtrack database configured in MONGODB_URI.
+2. Scoped Lifecycle Cleanup: before() and after() hooks call deleteMany({}) only after connecting to devtrack_automated_test, leaving application data in devtrack untouched during our run.
+
+Remaining Database Isolation Risks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1. Same-Cluster Fallback When TEST_MONGODB_URI Is Unset: Without TEST_MONGODB_URI, automated tests connect to the primary MongoDB Atlas cluster and share Atlas I/O, connection limits, and cluster namespace (only separated by logical DB name devtrack_automated_test).
+2. No Guard Preventing Dangerous DB Name Conflict or Concurrency Race:
+   - Concurrent Run Collision: Running npm test simultaneously from two shells/CI jobs against the same Atlas cluster will race on before()/after() deleteMany({}), corrupting in-flight test runs.
+   - URI Override Surprise: In .env.example, # TEST_MONGODB_URI=.../devtrack_test, yet api.test.js unconditionally overrides the database name with { dbName: "devtrack_automated_test" }, ignoring any database name encoded in TEST_MONGODB_URI.
+3. Sequential Test Mutation Coupling: The 11 tests mutate shared state in devtrack_automated_test without per-test isolation (beforeEach), so an interrupted test failure mid-suite relies solely on the after() hook (and next before() hook) to wipe leftover test records.
+
+10. Code Quality Assessment
+--------------------------------------------------------------------------------
+
+Overall maintainability and readability across server/ and client/ are strong for a student/internship MERN codebase:
+
+Strengths
+~~~~~~~~~
+- Simple, Understandable Abstractions: Controllers follow clean, predictable early-return validation patterns without over-engineered service/repository layers.
+- Effective Shared Utilities: server/src/utils/validators.js (../server/src/utils/validators.js) removes duplicated text/enum/date/ObjectId/ownership/search/metric logic across projectController.js, taskController.js, and issueController.js.
+- N+1 Avoidance: attachProjectMetrics aggregates task counts and open-issue counts in two $group queries instead of looping find/countDocuments per project.
+- Clean React 19 Patterns:
+  - ProjectFormModal.jsx, TaskFormModal.jsx, and IssueFormModal.jsx mount keyed inner components (ProjectFormContent, TaskFormContent, IssueFormContent keyed by _id || "new") when open, eliminating stale modal state and avoiding redundant useEffect state sync.
+  - Inline status/priority controls track updatingId and delete modals track deleteLoading to prevent double submissions.
+  - Responsive accessibility is carefully handled: Tasks.jsx and Issues.jsx assign distinct IDs to desktop (task-status-*) vs mobile (mobile-task-status-*) controls so duplicate IDs never enter the DOM simultaneously, and Profile.jsx uses min-w-0 + break-all to prevent narrow-viewport horizontal overflow.
+
+Minor Code-Quality Observations
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Verbose Controller Catch Blocks: Every controller action duplicates its own try/catch (500 JSON response) instead of delegating unexpected errors to next(err) in Express 5 (which natively catches rejected async route handlers and forwards them to the global error handler in app.js). This keeps explicit per-endpoint messages ("Failed to create project"), at the cost of small boilerplate repetition.
+- Dual List Rendering in Tasks.jsx / Issues.jsx: Keeping separate desktop <table> and mobile card lists in the JSX makes responsive styling clear, though edits to action buttons must be mirrored across both markups.
+
+11. Known Limitations
+--------------------------------------------------------------------------------
+
+Current Implementation Limitations
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1. Bearer Token Stored in localStorage: Susceptible to token exfiltration if XSS were introduced (client/src/api/axios.js).
+2. Account-Wide Session Invalidation: Single tokenVersion on User logs out every active device/tab simultaneously when logging out or changing password.
+3. In-Memory Rate Limiting: express-rate-limit (authLimiter) state resets on restart and only applies to single-process deployments; PUT /api/auth/password has no dedicated limiter.
+4. No Collection Pagination: GET /api/projects, GET /api/tasks, GET /api/issues, and GET /api/projects/:id return full result sets.
+5. Non-Transactional Cascade Deletion: deleteProject deletes child tasks/issues via Promise.all outside a MongoDB multi-document transaction.
+6. Lenient Date & Query-Filter Coercion: parseOptionalDate accepts JS date rollover strings (like "2026-02-30"), and list endpoints ignore unknown enum query strings rather than rejecting with 400.
+7. Incomplete Automated Coverage: Several endpoints (PUT /api/auth/profile, PUT /api/auth/password + tokenVersion test, authLimiter 429, direct task/issue PUT/DELETE) and all frontend React components lack automated tests.
+
+Deliberately Excluded Scope
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Real-time WebSocket updates, team collaboration/RBAC, file uploads/attachments, email verification/password resets, and third-party notification integrations were intentionally kept out of scope to preserve simplicity for the internship assessment.
+
+12. Recommendations
+--------------------------------------------------------------------------------
+
+Ordered by impact vs effort for post-assessment or optional polish (all optional relative to the working internship submission):
+
+1. Expand server/tests/api.test.js (High Value, Low Effort):
+   - Add automated tests for PUT /api/auth/profile, PUT /api/auth/password (specifically asserting old JWT fails 401 while newly returned JWT succeeds 200), PUT & DELETE on /api/tasks/:id and /api/issues/:id, GET /api/projects/:id nested payload, authLimiter 429 behavior, invalid JSON 400, and escapeRegex special characters.
+   - Refactor tests or add unique per-suite prefixes/separate TEST_MONGODB_URI in CI to eliminate concurrent test collisions.
+2. Tighten Two Minor Auth & Date Edge Cases (Medium Value, Very Low Effort):
+   - Reject newPassword === currentPassword in authController.js -> changePassword.
+   - Enforce strict calendar date validation (e.g., ISO YYYY-MM-DD component verification) in validators.js -> parseOptionalDate to avoid JS date rollover.
+   - Add authLimiter (or a dedicated password limiter) to PUT /api/auth/password in authRoutes.js, and set app.set("trust proxy", 1) when running behind a proxy.
+3. Production Scaling Enhancements (Optional Roadmap):
+   - Add optional page and limit query parameters to GET /api/projects, GET /api/tasks, and GET /api/issues.
+   - Wrap deleteProject cascade cleanup in a Mongoose transaction (session.withTransaction) when targeting MongoDB Atlas replica sets.
+   - Transition from localStorage JWTs to HttpOnly, Secure, SameSite cookie-based refresh tokens with per-session token tracking.
+   - Add lightweight React Testing Library / Playwright smoke checks for UI flows.
+
+13. Final Assessment
+--------------------------------------------------------------------------------
+
+DevTrack is complete, coherent, well-secured for its target scope, and ready for the Frigga Cloud Software Developer Intern assessment submission.
+
+- Architecture & Code Quality: Clean, idiomatic React 19 + Express 5 + Mongoose 9 separation without over-engineering; student-explainable helper design in validators.js and keyed modal patterns on the frontend.
+- Security & Isolation: Core security controls (bcryptjs cost 12, tokenVersion server-side revocation on logout and password change, authLimiter, helmet, cors, 10kb payload limit, escapeRegex, strict { _id, user } MongoDB ownership scoping, and verifyOwnedProject) are verified present in the actual source files.
+- Verification: All backend syntax checks passed, 11 / 11 automated API tests passed in devtrack_automated_test, ESLint reported zero errors/warnings, and Vite production build succeeded in 6.24s, with only transparent testing gaps and standard single-node/localStorage trade-offs documented above.

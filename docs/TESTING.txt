@@ -1,0 +1,124 @@
+DevTrack Testing Documentation
+================================================================================
+
+This document describes the automated test suite, frontend build/lint checks, database isolation strategy, and the exact test results observed in the current repository.
+
+1. Testing Approach & Framework
+--------------------------------------------------------------------------------
+
+- Backend Integration Testing: Uses Node.js's built-in test runner (node --test), assertion library (node:assert/strict), and native fetch API—avoiding external test frameworks or mocking libraries.
+- App Binding: server/tests/api.test.js (../server/tests/api.test.js) imports the Express app directly from server/src/app.js (../server/src/app.js) and binds it to an ephemeral OS-assigned port (app.listen(0)), allowing tests to run even if port 5000 is occupied.
+- Frontend Verification: Uses ESLint (eslint .) for static analysis (including eslint-plugin-react-hooks and eslint-plugin-react-refresh) and Vite (vite build) to verify production bundling.
+
+2. Test Environment & Database Isolation
+--------------------------------------------------------------------------------
+
+- Environment Setup:
+  - Loads .env via import "dotenv/config".
+  - Sets process.env.NODE_ENV = "test" (which suppresses HTTP request logging in app.js).
+  - Uses process.env.JWT_SECRET (falling back to "devtrack-test-secret-key" if unset in an isolated CI environment).
+- Isolated Database Strategy:
+  - Connects to process.env.TEST_MONGODB_URI || process.env.MONGODB_URI with { dbName: "devtrack_automated_test" }.
+  - Passing dbName: "devtrack_automated_test" keeps all test writes and cleanup operations completely separate from your development/primary MongoDB Atlas database.
+  - before and after hooks run deleteMany({}) across User, Project, Task, and Issue inside devtrack_automated_test only, then disconnect Mongoose and close the HTTP server.
+
+3. Automated Backend Test Cases (server/tests/api.test.js)
+--------------------------------------------------------------------------------
+
+The backend suite contains 11 integration tests inside one suite (DevTrack API Integration Tests):
+
++----+--------------------+-----------------------------------+----------------------------------------+
+| #  | Category           | Test Case Description             | Verified Status / Behaviour            |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 1  | Health             | GET /api/health returns healthy   | 200, success: true,                    |
+|    |                    | database status                   | database: "connected"                  |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 2  | Authorization      | rejects unauthenticated requests  | 401 on /auth/me, /dashboard,           |
+|    |                    | to protected routes               | /projects, /tasks, /issues without     |
+|    |                    |                                   | token                                  |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 3  | Auth / Validation  | registers a new user, hides       | 201 with token and                     |
+|    |                    | password, and rejects duplicate   | user.password === undefined; 409 on    |
+|    |                    | emails                            | case-insensitive duplicate email;      |
+|    |                    |                                   | creates User B (bob@example.com)       |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 4  | Auth               | logs in valid credentials and     | 401 on wrong password; 200 with token  |
+|    |                    | rejects invalid credentials       | and user.password === undefined on     |
+|    |                    |                                   | valid credentials                      |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 5  | Projects CRUD &    | supports project CRUD and         | 400 when deadline < startDate; 201     |
+|    | Validation         | validates dates                   | project creation; 200 filtered list    |
+|    |                    |                                   | (?search=Core&status=Active); 200 PUT  |
+|    |                    |                                   | update; 400 on malformed ObjectId      |
+|    |                    |                                   | (not-an-id)                            |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 6  | Tasks CRUD &       | supports task CRUD, status patch, | 201 create linked to owned project;    |
+|    | Filtering          | and filtering                     | 200 PATCH /tasks/:id/status to "Done"; |
+|    |                    |                                   | 200 filtered list                      |
+|    |                    |                                   | (?status=Done&search=integration)      |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 7  | Issues CRUD &      | supports issue CRUD, status       | 201 create linked to owned project;    |
+|    | Filtering          | patch, and filtering              | 200 PATCH /issues/:id/status to        |
+|    |                    |                                   | "Resolved"; 200 filtered list          |
+|    |                    |                                   | (?severity=Critical&status=Resolved)   |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 8  | Dashboard          | computes real MongoDB dashboard   | 200 returning totalProjects: 1,        |
+|    |                    | stats                             | totalTasks: 1, completedTasks: 1,      |
+|    |                    |                                   | completionRate: 100, resolvedIssues: 1 |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 9  | Ownership          | enforces user ownership isolation | User B receives 404 on                 |
+|    | Isolation          | across projects, tasks, and       | GET/PUT/DELETE /projects/:id,          |
+|    |                    | issues                            | POST /tasks with User A's project,     |
+|    |                    |                                   | GET /tasks/:id, and GET /issues/:id    |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 10 | Cascade Deletion   | cascade deletes project tasks and | DELETE /projects/:id returns 200;      |
+|    |                    | issues when a project is deleted  | subsequent GET /tasks/:id and          |
+|    |                    |                                   | GET /issues/:id return 404             |
++----+--------------------+-----------------------------------+----------------------------------------+
+| 11 | Logout             | invalidates JWT on logout         | POST /api/auth/logout returns 200;     |
+|    | Invalidation       |                                   | subsequent GET /api/auth/me with that  |
+|    |                    |                                   | same JWT returns 401                   |
++----+--------------------+-----------------------------------+----------------------------------------+
+
+4. How to Execute Tests & Checks
+--------------------------------------------------------------------------------
+
+Code (bash):
+  # Backend automated API tests
+  cd server
+  npm test
+
+  # Frontend ESLint and production build
+  cd client
+  npm run lint
+  npm run build
+
+Note — Prerequisite: Running cd server && npm test requires network access to MongoDB Atlas (with your IP allowed in Atlas Network Access) or a reachable TEST_MONGODB_URI configured in server/.env.
+
+5. Actual Executed Results
+--------------------------------------------------------------------------------
+
+Executed directly against the current repository:
+
++-------------------------------+-------------------------------+----------------------------------------+
+| Check                         | Command                       | Actual Outcome                         |
++-------------------------------+-------------------------------+----------------------------------------+
+| Backend API Integration Suite | cd server && npm test         | Passed — 11 tests, 1 suite, 11 passed, |
+|                               |                               | 0 failed, 0 skipped (6890.85ms suite   |
+|                               |                               | execution, 12336.75ms total duration)  |
+|                               |                               | against devtrack_automated_test.       |
++-------------------------------+-------------------------------+----------------------------------------+
+| Frontend ESLint               | cd client && npm run lint     | Passed — eslint . exited with code 0   |
+|                               |                               | (0 errors, 0 warnings).                |
++-------------------------------+-------------------------------+----------------------------------------+
+| Frontend Production Build     | cd client && npm run build    | Passed — vite build exited with code 0 |
+|                               |                               | in 7.15s, transforming 2315 modules    |
+|                               |                               | and producing dist/index.html,         |
+|                               |                               | dist/assets/index-NVg0jigr.css, and    |
+|                               |                               | dist/assets/index-BQHYodpM.js.         |
++-------------------------------+-------------------------------+----------------------------------------+
+
+Scope & Honest Notes
+~~~~~~~~~~~~~~~~~~~~
+- Not automated in api.test.js: PUT /api/auth/profile, PUT /api/auth/password, express-rate-limit 429 threshold triggering, malformed JSON 400 bodies, and direct frontend React unit/component tests are not currently part of the automated test suite.
+- No code coverage tooling is configured: Coverage percentages are not measured or claimed.

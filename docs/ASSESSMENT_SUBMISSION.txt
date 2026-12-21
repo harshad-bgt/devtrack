@@ -1,0 +1,69 @@
+DevTrack — Frigga Cloud Internship Assessment Submission Summary
+================================================================================
+
+- Project: DevTrack – Developer Project & Issue Management Platform
+- Repository: https://github.com/harshad-bgt/devtrack
+- Stack: MongoDB Atlas, Express 5, React 19, Node.js, Vite 8, Tailwind CSS v4, Mongoose 9
+
+1. Project Overview
+--------------------------------------------------------------------------------
+
+DevTrack is a full-stack MERN project, task, and issue management web application built for individual developers and small workflows. Authenticated users can manage projects, assign and filter tasks, log and resolve bugs/issues, view live MongoDB-computed dashboard metrics, and update their profile and password.
+
+2. Main Implementation Highlights
+--------------------------------------------------------------------------------
+
+- Clean Three-Tier Structure: Express REST API (server/src/) cleanly separated from the React + Vite SPA (client/src/), with app.js decoupled from server.js for port-safe automated testing.
+- Complete Resource Workflows:
+  - Projects: Create, search/filter by status & priority, edit details, view nested tasks/issues on /projects/:id, and cascade-delete associated tasks and issues.
+  - Tasks & Issues: Create, edit, delete, search/filter across multiple criteria, and perform quick inline status/priority updates guarded against duplicate clicks.
+  - Dashboard: Real-time counts, task completion progress bar, and top 5 recent projects/tasks/issues computed from MongoDB aggregations.
+  - Profile: Display account info, update display name, change password (returning a refreshed JWT), and log out.
+
+3. Key Technical Decisions & Problem-Solving Examples
+--------------------------------------------------------------------------------
+
+1. Server-Side JWT Invalidation Without Redis (tokenVersion):
+   - Decision: Added tokenVersion (default: 0) to User (server/src/models/User.js) and embedded it in JWT payloads (server/src/utils/generateToken.js). protect checks (decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0).
+   - Benefit: Calling POST /api/auth/logout or changing password via PUT /api/auth/password genuinely invalidates prior tokens in MongoDB without needing an external Redis blacklist.
+2. Preventing Cross-User Data Leaks at Query Level:
+   - Decision: Every read, update, and delete queries { _id: id, user: req.user._id }, and task/issue creation validates project ownership via verifyOwnedProject (server/src/utils/validators.js).
+   - Benefit: Returns 404 uniformly whether a document does not exist or belongs to another user.
+3. Avoiding N+1 Queries on Project Lists (attachProjectMetrics):
+   - Decision: Rather than querying tasks and issues once per project card, attachProjectMetrics uses two $group aggregations over the returned project IDs.
+4. Safe Search Regex & Express 5 Body Guards:
+   - Problem: Unescaped user search strings in new RegExp(...) crash on characters like ( or [, and empty POST bodies in Express 5 make req.body undefined.
+   - Fix: Added escapeRegex in validators.js and req.body || {} guards across controllers.
+5. Preventing React 19 Hook Lint & Modal Stale-State Bugs:
+   - Decision: Modal forms (ProjectFormModal, TaskFormModal, IssueFormModal) mount keyed inner form components (key={initialData?._id || "new"}) only when open instead of syncing props with useEffect, and data pages use a simple refreshKey trigger with cancellation flags.
+6. Responsive Mobile Overflow & Drawer Fix:
+   - Problem: Long email addresses previously overflowed the /profile summary card at 375px width, pushing the sidebar Logout button offscreen.
+   - Fix: Added min-w-0 and break-all in Profile.jsx, plus h-dvh and overflow-y-auto on <nav> in Layout.jsx.
+
+4. Validation, Error Handling & Security Summary
+--------------------------------------------------------------------------------
+
+- Validation: Centralized validateTextField, validateEnumField, parseOptionalDate, and isValidObjectId in server/src/utils/validators.js; deadline >= startDate enforced on projects; email syntax and 8–128 char passwords enforced on auth.
+- Error Handling: Global Express error handler normalizes malformed JSON (SyntaxError), Mongoose ValidationError, and CastError to 400, while masking unexpected 500 errors behind "Internal server error".
+- Security: bcryptjs (cost 12), select: false on User.password, express-rate-limit (25 requests / 15 minutes) on /register and /login, helmet(), cors, and 10kb JSON limit.
+
+5. Testing & Verification
+--------------------------------------------------------------------------------
+
+- Backend Integration Tests (cd server && npm test): 11 / 11 passed against isolated devtrack_automated_test DB (health, 401 rejections, register/duplicate 409, login/invalid login, project CRUD + date checks, task CRUD/filter, issue CRUD/filter, dashboard aggregations, cross-user isolation, cascade delete, logout invalidation).
+- Frontend Checks (cd client && npm run lint && npm run build): ESLint passed (0 errors, 0 warnings) and Vite production build succeeded (7.15s).
+
+6. How to Run and Demonstrate
+--------------------------------------------------------------------------------
+
+Code (bash):
+  # 1. Configure server/.env (based on server/.env.example)
+  cd server && npm install && npm run dev
+
+  # 2. In a second terminal, start frontend (client/.env optional)
+  cd client && npm install && npm run dev
+
+  # 3. Run isolated backend tests
+  cd server && npm test
+
+Open http://localhost:5173, register an account, create a project, add tasks and issues from Project Details, filter and toggle statuses on /tasks and /issues, verify live Dashboard counts and browser refresh persistence (F5), edit your name on /profile, and log out.

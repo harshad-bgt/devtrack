@@ -1,0 +1,186 @@
+DevTrack Database Design
+================================================================================
+
+DevTrack uses MongoDB Atlas with Mongoose 9 (server/src/models/). Four Mongoose models map to four MongoDB collections: users, projects, tasks, and issues.
+
+1. Entity Relationship Diagram
+--------------------------------------------------------------------------------
+
+Diagram (mermaid):
+  erDiagram
+      USER ||--o{ PROJECT : "owns (user ref)"
+      USER ||--o{ TASK : "owns (user ref)"
+      USER ||--o{ ISSUE : "owns (user ref)"
+      PROJECT ||--o{ TASK : "contains (project ref)"
+      PROJECT ||--o{ ISSUE : "tracks (project ref)"
+
+      USER {
+          ObjectId _id PK
+          string name
+          string email UK
+          string password
+          string avatar
+          number tokenVersion
+          date createdAt
+          date updatedAt
+      }
+
+      PROJECT {
+          ObjectId _id PK
+          string name
+          string description
+          date startDate
+          date deadline
+          string status
+          string priority
+          ObjectId user FK
+          date createdAt
+          date updatedAt
+      }
+
+      TASK {
+          ObjectId _id PK
+          string title
+          string description
+          ObjectId project FK
+          string status
+          string priority
+          date dueDate
+          ObjectId user FK
+          date createdAt
+          date updatedAt
+      }
+
+      ISSUE {
+          ObjectId _id PK
+          string title
+          string description
+          ObjectId project FK
+          string severity
+          string status
+          ObjectId user FK
+          date createdAt
+          date updatedAt
+      }
+
+2. Collection Schemas
+--------------------------------------------------------------------------------
+
+A. users (User — ../server/src/models/User.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| name                 | String   | Required               | trim: true, minlength: 2, maxlength: 50.         |
+| email                | String   | Required               | unique: true, lowercase: true, trim: true.       |
+|                      |          |                        | Validated in controller with                     |
+|                      |          |                        | /^[^\s@]+@[^\s@]+\.[^\s@]+$/.                    |
+| password             | String   | Required               | select: false (excluded from queries unless      |
+|                      |          |                        | .select("+password") is explicit). Stored as     |
+|                      |          |                        | bcryptjs hash (cost 12).                         |
+| avatar               | String   | Default ""             | Reserved profile avatar URL/string.              |
+| tokenVersion         | Number   | Default 0              | Incremented on logout and password change to     |
+|                      |          |                        | invalidate older JWTs.                           |
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+B. projects (Project — ../server/src/models/Project.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| name                 | String   | Required               | trim: true, minlength: 2, maxlength: 100.        |
+| description          | String   | Default ""             | trim: true, maxlength: 1000.                     |
+| startDate            | Date     | Default null           | Optional project start date.                     |
+| deadline             | Date     | Default null           | Optional target deadline. Controller validates   |
+|                      |          |                        | deadline >= startDate when both exist.           |
+| status               | String   | Default "Planning"     | Enum: "Planning", "Active", "Completed".         |
+| priority             | String   | Default "Medium"       | Enum: "Low", "Medium", "High".                   |
+| user                 | ObjectId | Required               | ref: "User", index: true. Owner reference.       |
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+C. tasks (Task — ../server/src/models/Task.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| title                | String   | Required               | trim: true, minlength: 2, maxlength: 150.        |
+| description          | String   | Default ""             | trim: true, maxlength: 1000.                     |
+| project              | ObjectId | Required               | ref: "Project", index: true. Must belong to the  |
+|                      |          |                        | same user.                                       |
+| status               | String   | Default "Todo"         | Enum: "Todo", "In Progress", "Done".             |
+| priority             | String   | Default "Medium"       | Enum: "Low", "Medium", "High".                   |
+| dueDate              | Date     | Default null           | Optional task due date.                          |
+| user                 | ObjectId | Required               | ref: "User", index: true. Owner reference.       |
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+D. issues (Issue — ../server/src/models/Issue.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
++----------------------+----------+------------------------+--------------------------------------------------+
+| Field                | Type     | Required / Default     | Constraints & Notes                              |
++----------------------+----------+------------------------+--------------------------------------------------+
+| _id                  | ObjectId | Auto-generated         | Primary key.                                     |
+| title                | String   | Required               | trim: true, minlength: 2, maxlength: 150.        |
+| description          | String   | Default ""             | trim: true, maxlength: 1500.                     |
+| project              | ObjectId | Required               | ref: "Project", index: true. Must belong to the  |
+|                      |          |                        | same user.                                       |
+| severity             | String   | Default "Medium"       | Enum: "Low", "Medium", "High", "Critical".       |
+| status               | String   | Default "Open"         | Enum: "Open", "In Progress", "Resolved".         |
+| user                 | ObjectId | Required               | ref: "User", index: true. Owner reference.       |
+| createdAt / updatedAt| Date     | Auto (timestamps: true)| Managed by Mongoose.                             |
++----------------------+----------+------------------------+--------------------------------------------------+
+
+3. Indexes
+--------------------------------------------------------------------------------
+
++------------+-----------------------+------------------------------------------------------------------+
+| Collection | Indexed Field(s)      | Purpose                                                          |
++------------+-----------------------+------------------------------------------------------------------+
+| users      | _id (default),        | Fast login lookup and database-level duplicate email prevention  |
+|            | email (unique: true)  | (handled with HTTP 409 on Mongo error code 11000).               |
++------------+-----------------------+------------------------------------------------------------------+
+| projects   | _id (default), user   | Efficient filtering and dashboard aggregation per user.          |
++------------+-----------------------+------------------------------------------------------------------+
+| tasks      | _id (default),        | Fast user task lists, project-details task lookups, and          |
+|            | user, project         | Task.aggregate completion counts.                                |
++------------+-----------------------+------------------------------------------------------------------+
+| issues     | _id (default),        | Fast user issue lists, project-details issue lookups, and        |
+|            | user, project         | Issue.aggregate open-issue counts.                               |
++------------+-----------------------+------------------------------------------------------------------+
+
+4. Validation Rules
+--------------------------------------------------------------------------------
+
+Validation happens in two layers:
+1. Controller & Helper Validation (../server/src/utils/validators.js and controllers):
+   - validateTextField: ensures strings, trims whitespace, checks required, min, and max lengths.
+   - validateEnumField: verifies status, priority, and severity values against schema enum arrays.
+   - parseOptionalDate: converts "" or null to null and rejects malformed date strings (Number.isNaN(parsed.getTime())).
+   - verifyOwnedProject: verifies ObjectId validity and confirms the target project belongs to req.user._id.
+   - Project timeline rule: rejects updates or creations where deadline < startDate.
+   - Auth rules (authController.js): enforces password length 8–128 characters for registration and password changes, and validates email syntax before querying or creating.
+2. Mongoose Schema Validation: Enforces required, minlength, maxlength, enum, and unique constraints as a second line of defense at the ODM layer.
+
+5. Ownership Rules & Cascade Deletion Behaviour
+--------------------------------------------------------------------------------
+
+- User Ownership: Every Project, Task, and Issue stores user: ObjectId. All read, update, status-patch, and delete queries include user: req.user._id in the MongoDB filter so users can never view or modify another user's records.
+- Project Ownership on Task/Issue Mutations: Creating a task or issue—or moving one to a different project via PUT—must pass verifyOwnedProject(project, req.user._id) so a user cannot link their task or issue to another user's project.
+- Cascade Deletion: In deleteProject (../server/src/controllers/projectController.js), once Project.findOneAndDelete({ _id: id, user: req.user._id }) deletes the project, the controller executes:
+
+  Code (js):
+    await Promise.all([
+      Task.deleteMany({ project: project._id, user: req.user._id }),
+      Issue.deleteMany({ project: project._id, user: req.user._id }),
+    ]);
+
+  This prevents orphaned tasks or issues from remaining in MongoDB or skewing dashboard statistics.
