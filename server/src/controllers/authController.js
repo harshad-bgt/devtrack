@@ -1,10 +1,31 @@
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import User from "../models/User.js";
+import {
+  AUTH_COOKIE_NAME,
+  CSRF_COOKIE_NAME,
+  extractAuthToken,
+  getAuthCookieOptions,
+  getClearAuthCookieOptions,
+  getClearCsrfCookieOptions,
+  issueCsrfCookie,
+} from "../utils/cookies.js";
 import generateToken from "../utils/generateToken.js";
-import { validateTextField } from "../utils/validators.js";
+import { isValidObjectId, validateTextField } from "../utils/validators.js";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const BCRYPT_SALT_ROUNDS = 12;
+
+// @desc    Issue a CSRF cookie and return the matching token for SPA requests
+// @route   GET /api/auth/csrf-token
+// @access  Public
+export const getCsrfToken = (_req, res) => {
+  const csrfToken = issueCsrfCookie(res);
+  return res.status(200).json({
+    success: true,
+    csrfToken,
+  });
+};
 
 const formatUser = (user, includeCreatedAt = false) => {
   const formatted = {
@@ -71,7 +92,7 @@ export const registerUser = async (req, res) => {
       });
     }
 
-    const hashedPassword = await bcrypt.hash(password, 12);
+    const hashedPassword = await bcrypt.hash(password, BCRYPT_SALT_ROUNDS);
 
     const user = await User.create({
       name: nameCheck.value,
@@ -80,12 +101,14 @@ export const registerUser = async (req, res) => {
     });
 
     const token = generateToken(user._id.toString(), user.tokenVersion);
+    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
+    const csrfToken = issueCsrfCookie(res);
 
     return res.status(201).json({
       success: true,
       message: "Registration successful",
-      token,
-      user: formatUser(user),
+      csrfToken,
+      user: formatUser(user, true),
     });
   } catch (error) {
     if (error.code === 11000) {
@@ -144,12 +167,14 @@ export const loginUser = async (req, res) => {
     }
 
     const token = generateToken(user._id.toString(), user.tokenVersion);
+    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
+    const csrfToken = issueCsrfCookie(res);
 
     return res.status(200).json({
       success: true,
       message: "Login successful",
-      token,
-      user: formatUser(user),
+      csrfToken,
+      user: formatUser(user, true),
     });
   } catch (error) {
     console.error("Login error:", error.message);
@@ -241,6 +266,13 @@ export const changePassword = async (req, res) => {
       });
     }
 
+    if (newPassword === currentPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must be different from your current password",
+      });
+    }
+
     const user = await User.findById(req.user._id).select("+password");
     if (!user) {
       return res.status(404).json({
@@ -257,17 +289,19 @@ export const changePassword = async (req, res) => {
       });
     }
 
-    user.password = await bcrypt.hash(newPassword, 12);
+    user.password = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
     user.tokenVersion = (user.tokenVersion ?? 0) + 1;
     await user.save();
 
-    // Return a fresh token for the active session while invalidating older tokens
+    // Issue a refreshed HttpOnly cookie for the active session while revoking prior tokens
     const token = generateToken(user._id.toString(), user.tokenVersion);
+    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
+    const csrfToken = issueCsrfCookie(res);
 
     return res.status(200).json({
       success: true,
       message: "Password updated successfully",
-      token,
+      csrfToken,
     });
   } catch (error) {
     console.error("Change password error:", error.message);
@@ -284,23 +318,25 @@ export const changePassword = async (req, res) => {
 // @access  Public
 export const logoutUser = async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
-    const token = authHeader?.startsWith("Bearer ")
-      ? authHeader.split(" ")[1]
-      : null;
+    const token = extractAuthToken(req);
 
     if (token && process.env.JWT_SECRET) {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      const user = await User.findById(decoded.userId);
+      if (decoded && isValidObjectId(decoded.userId)) {
+        const user = await User.findById(decoded.userId);
 
-      if (user && (user.tokenVersion ?? 0) === (decoded.tokenVersion ?? 0)) {
-        user.tokenVersion = (user.tokenVersion ?? 0) + 1;
-        await user.save();
+        if (user && (user.tokenVersion ?? 0) === (decoded.tokenVersion ?? 0)) {
+          user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+          await user.save();
+        }
       }
     }
   } catch {
     // Expired or invalid tokens still complete logout cleanly
   }
+
+  res.clearCookie(AUTH_COOKIE_NAME, getClearAuthCookieOptions());
+  res.clearCookie(CSRF_COOKIE_NAME, getClearCsrfCookieOptions());
 
   return res.status(200).json({
     success: true,

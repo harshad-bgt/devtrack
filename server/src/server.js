@@ -13,6 +13,22 @@ const startServer = async () => {
     process.exit(1);
   }
 
+  if (
+    process.env.NODE_ENV === "production" &&
+    process.env.JWT_SECRET.length < 32
+  ) {
+    console.error(
+      "Server startup failed: JWT_SECRET must be at least 32 characters in production"
+    );
+    process.exit(1);
+  }
+
+  if (process.env.JWT_SECRET.length < 32) {
+    console.warn(
+      "Warning: JWT_SECRET is shorter than 32 characters. Use a stronger secret for production."
+    );
+  }
+
   try {
     await connectDB();
 

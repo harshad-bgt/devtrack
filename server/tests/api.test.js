@@ -16,26 +16,93 @@ const TEST_DB_NAME = "devtrack_automated_test";
 
 let server;
 let baseUrl;
-let tokenA;
-let tokenB;
+let sessionA;
+let sessionB;
 let projectId;
 let taskId;
 let issueId;
 
-const apiRequest = async (path, { method = "GET", token, body } = {}) => {
-  const headers = { "Content-Type": "application/json" };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+const applySetCookies = (jar, response) => {
+  const rawCookies =
+    typeof response.headers.getSetCookie === "function"
+      ? response.headers.getSetCookie()
+      : [];
+
+  for (const header of rawCookies) {
+    const [pair, ...attrs] = header.split(";").map((part) => part.trim());
+    const idx = pair.indexOf("=");
+    if (idx <= 0) continue;
+    const name = pair.slice(0, idx);
+    const value = pair.slice(idx + 1);
+    const isCleared =
+      value === "" ||
+      attrs.some(
+        (attr) =>
+          attr.toLowerCase() === "max-age=0" ||
+          attr.toLowerCase().includes("1970")
+      );
+    if (isCleared) {
+      jar.delete(name);
+    } else {
+      jar.set(name, value);
+    }
   }
+};
 
-  const response = await fetch(`${baseUrl}${path}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+const createSessionClient = () => {
+  const jar = new Map();
 
-  const data = await response.json().catch(() => ({}));
-  return { status: response.status, data };
+  const request = async (
+    path,
+    { method = "GET", body, headers: extraHeaders = {}, useCsrf = true } = {}
+  ) => {
+    const isMutating = ["POST", "PUT", "PATCH", "DELETE"].includes(method);
+    if (isMutating && useCsrf && !jar.has("devtrack_csrf")) {
+      const csrfRes = await fetch(`${baseUrl}/auth/csrf-token`);
+      applySetCookies(jar, csrfRes);
+    }
+
+    const headers = { "Content-Type": "application/json", ...extraHeaders };
+    if (jar.size > 0) {
+      headers.Cookie = [...jar.entries()]
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ");
+    }
+    if (isMutating && useCsrf && jar.has("devtrack_csrf")) {
+      headers["X-CSRF-Token"] = jar.get("devtrack_csrf");
+    }
+
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+
+    applySetCookies(jar, response);
+    const data = await response.json().catch(() => ({}));
+    return {
+      status: response.status,
+      data,
+      setCookies:
+        typeof response.headers.getSetCookie === "function"
+          ? response.headers.getSetCookie()
+          : [],
+    };
+  };
+
+  return {
+    request,
+    getCookie: (name) => jar.get(name),
+    snapshotCookies: () => new Map(jar),
+  };
+};
+
+const apiRequest = async (path, options = {}) => {
+  if (options.token) {
+    return options.token.request(path, options);
+  }
+  const client = createSessionClient();
+  return client.request(path, options);
 };
 
 describe("DevTrack API Integration Tests", () => {
@@ -95,8 +162,9 @@ describe("DevTrack API Integration Tests", () => {
     }
   });
 
-  it("registers a new user, hides password, and rejects duplicate emails", async () => {
-    const regA = await apiRequest("/auth/register", {
+  it("registers a new user, hides password and token, sets HttpOnly cookie, and rejects duplicates", async () => {
+    sessionA = createSessionClient();
+    const regA = await sessionA.request("/auth/register", {
       method: "POST",
       body: {
         name: "Alice Developer",
@@ -105,9 +173,13 @@ describe("DevTrack API Integration Tests", () => {
       },
     });
     assert.equal(regA.status, 201);
-    assert.ok(regA.data.token);
+    assert.equal(regA.data.token, undefined);
     assert.equal(regA.data.user.password, undefined);
-    tokenA = regA.data.token;
+    assert.ok(sessionA.getCookie("devtrack_token"));
+    const authCookieHeader = regA.setCookies.find((c) =>
+      c.startsWith("devtrack_token=")
+    );
+    assert.ok(authCookieHeader?.includes("HttpOnly"));
 
     const dup = await apiRequest("/auth/register", {
       method: "POST",
@@ -119,7 +191,8 @@ describe("DevTrack API Integration Tests", () => {
     });
     assert.equal(dup.status, 409);
 
-    const regB = await apiRequest("/auth/register", {
+    sessionB = createSessionClient();
+    const regB = await sessionB.request("/auth/register", {
       method: "POST",
       body: {
         name: "Bob Reviewer",
@@ -128,7 +201,7 @@ describe("DevTrack API Integration Tests", () => {
       },
     });
     assert.equal(regB.status, 201);
-    tokenB = regB.data.token;
+    assert.ok(sessionB.getCookie("devtrack_token"));
   });
 
   it("logs in valid credentials and rejects invalid credentials", async () => {
@@ -138,20 +211,20 @@ describe("DevTrack API Integration Tests", () => {
     });
     assert.equal(invalid.status, 401);
 
-    const valid = await apiRequest("/auth/login", {
+    sessionA = createSessionClient();
+    const valid = await sessionA.request("/auth/login", {
       method: "POST",
       body: { email: "alice@example.com", password: "Password123!" },
     });
     assert.equal(valid.status, 200);
-    assert.ok(valid.data.token);
+    assert.equal(valid.data.token, undefined);
     assert.equal(valid.data.user.password, undefined);
-    tokenA = valid.data.token;
+    assert.ok(sessionA.getCookie("devtrack_token"));
   });
 
   it("supports project CRUD and validates dates", async () => {
-    const badDates = await apiRequest("/projects", {
+    const badDates = await sessionA.request("/projects", {
       method: "POST",
-      token: tokenA,
       body: {
         name: "Bad Dates",
         startDate: "2026-06-10",
@@ -160,9 +233,8 @@ describe("DevTrack API Integration Tests", () => {
     });
     assert.equal(badDates.status, 400);
 
-    const created = await apiRequest("/projects", {
+    const created = await sessionA.request("/projects", {
       method: "POST",
-      token: tokenA,
       body: {
         name: "DevTrack Core",
         description: "Core API and UI",
@@ -175,28 +247,24 @@ describe("DevTrack API Integration Tests", () => {
     assert.equal(created.status, 201);
     projectId = created.data.project._id;
 
-    const list = await apiRequest("/projects?search=Core&status=Active", {
-      token: tokenA,
-    });
+    const list = await sessionA.request("/projects?search=Core&status=Active");
     assert.equal(list.status, 200);
     assert.equal(list.data.projects.length, 1);
 
-    const updated = await apiRequest(`/projects/${projectId}`, {
+    const updated = await sessionA.request(`/projects/${projectId}`, {
       method: "PUT",
-      token: tokenA,
       body: { name: "DevTrack Core v2", priority: "Medium" },
     });
     assert.equal(updated.status, 200);
     assert.equal(updated.data.project.name, "DevTrack Core v2");
 
-    const invalidId = await apiRequest("/projects/not-an-id", { token: tokenA });
+    const invalidId = await sessionA.request("/projects/not-an-id");
     assert.equal(invalidId.status, 400);
   });
 
   it("supports task CRUD, status patch, and filtering", async () => {
-    const created = await apiRequest("/tasks", {
+    const created = await sessionA.request("/tasks", {
       method: "POST",
-      token: tokenA,
       body: {
         title: "Write API integration tests",
         description: "Cover auth and CRUD",
@@ -208,25 +276,23 @@ describe("DevTrack API Integration Tests", () => {
     assert.equal(created.status, 201);
     taskId = created.data.task._id;
 
-    const patched = await apiRequest(`/tasks/${taskId}/status`, {
+    const patched = await sessionA.request(`/tasks/${taskId}/status`, {
       method: "PATCH",
-      token: tokenA,
       body: { status: "Done" },
     });
     assert.equal(patched.status, 200);
     assert.equal(patched.data.task.status, "Done");
 
-    const filtered = await apiRequest("/tasks?status=Done&search=integration", {
-      token: tokenA,
-    });
+    const filtered = await sessionA.request(
+      "/tasks?status=Done&search=integration"
+    );
     assert.equal(filtered.status, 200);
     assert.equal(filtered.data.tasks.length, 1);
   });
 
   it("supports issue CRUD, status patch, and filtering", async () => {
-    const created = await apiRequest("/issues", {
+    const created = await sessionA.request("/issues", {
       method: "POST",
-      token: tokenA,
       body: {
         title: "Session expires too quickly",
         description: "Steps to reproduce",
@@ -238,23 +304,22 @@ describe("DevTrack API Integration Tests", () => {
     assert.equal(created.status, 201);
     issueId = created.data.issue._id;
 
-    const patched = await apiRequest(`/issues/${issueId}/status`, {
+    const patched = await sessionA.request(`/issues/${issueId}/status`, {
       method: "PATCH",
-      token: tokenA,
       body: { status: "Resolved" },
     });
     assert.equal(patched.status, 200);
     assert.equal(patched.data.issue.status, "Resolved");
 
-    const filtered = await apiRequest("/issues?severity=Critical&status=Resolved", {
-      token: tokenA,
-    });
+    const filtered = await sessionA.request(
+      "/issues?severity=Critical&status=Resolved"
+    );
     assert.equal(filtered.status, 200);
     assert.equal(filtered.data.issues.length, 1);
   });
 
   it("computes real MongoDB dashboard stats", async () => {
-    const dash = await apiRequest("/dashboard", { token: tokenA });
+    const dash = await sessionA.request("/dashboard");
     assert.equal(dash.status, 200);
     assert.equal(dash.data.stats.totalProjects, 1);
     assert.equal(dash.data.stats.totalTasks, 1);
@@ -264,15 +329,11 @@ describe("DevTrack API Integration Tests", () => {
   });
 
   it("enforces user ownership isolation across projects, tasks, and issues", async () => {
-    assert.equal(
-      (await apiRequest(`/projects/${projectId}`, { token: tokenB })).status,
-      404
-    );
+    assert.equal((await sessionB.request(`/projects/${projectId}`)).status, 404);
     assert.equal(
       (
-        await apiRequest(`/projects/${projectId}`, {
+        await sessionB.request(`/projects/${projectId}`, {
           method: "PUT",
-          token: tokenB,
           body: { name: "Unauthorized Edit" },
         })
       ).status,
@@ -280,58 +341,50 @@ describe("DevTrack API Integration Tests", () => {
     );
     assert.equal(
       (
-        await apiRequest(`/projects/${projectId}`, {
+        await sessionB.request(`/projects/${projectId}`, {
           method: "DELETE",
-          token: tokenB,
         })
       ).status,
       404
     );
     assert.equal(
       (
-        await apiRequest("/tasks", {
+        await sessionB.request("/tasks", {
           method: "POST",
-          token: tokenB,
           body: { title: "Cross-user task", project: projectId },
         })
       ).status,
       404
     );
-    assert.equal(
-      (await apiRequest(`/tasks/${taskId}`, { token: tokenB })).status,
-      404
-    );
-    assert.equal(
-      (await apiRequest(`/issues/${issueId}`, { token: tokenB })).status,
-      404
-    );
+    assert.equal((await sessionB.request(`/tasks/${taskId}`)).status, 404);
+    assert.equal((await sessionB.request(`/issues/${issueId}`)).status, 404);
   });
 
   it("cascade deletes project tasks and issues when a project is deleted", async () => {
-    const del = await apiRequest(`/projects/${projectId}`, {
+    const del = await sessionA.request(`/projects/${projectId}`, {
       method: "DELETE",
-      token: tokenA,
     });
     assert.equal(del.status, 200);
 
-    assert.equal(
-      (await apiRequest(`/tasks/${taskId}`, { token: tokenA })).status,
-      404
-    );
-    assert.equal(
-      (await apiRequest(`/issues/${issueId}`, { token: tokenA })).status,
-      404
-    );
+    assert.equal((await sessionA.request(`/tasks/${taskId}`)).status, 404);
+    assert.equal((await sessionA.request(`/issues/${issueId}`)).status, 404);
   });
 
-  it("invalidates JWT on logout", async () => {
-    const logoutRes = await apiRequest("/auth/logout", {
+  it("invalidates JWT cookie on logout", async () => {
+    const preLogoutToken = sessionA.getCookie("devtrack_token");
+    assert.ok(preLogoutToken);
+
+    const logoutRes = await sessionA.request("/auth/logout", {
       method: "POST",
-      token: tokenA,
     });
     assert.equal(logoutRes.status, 200);
+    assert.equal(sessionA.getCookie("devtrack_token"), undefined);
 
-    const afterLogout = await apiRequest("/auth/me", { token: tokenA });
-    assert.equal(afterLogout.status, 401);
+    const replayedRes = await fetch(`${baseUrl}/auth/me`, {
+      headers: {
+        Cookie: `devtrack_token=${preLogoutToken}`,
+      },
+    });
+    assert.equal(replayedRes.status, 401);
   });
 });
