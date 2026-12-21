@@ -48,6 +48,8 @@ export const validateEnumField = (value, allowedValues, label, defaultValue) => 
   return { value: selected };
 };
 
+const ISO_DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+
 export const parseOptionalDate = (value, label = "date") => {
   if (value === undefined) {
     return { provided: false, valid: true, value: undefined };
@@ -55,6 +57,29 @@ export const parseOptionalDate = (value, label = "date") => {
 
   if (value === null || value === "") {
     return { provided: true, valid: true, value: null };
+  }
+
+  if (typeof value !== "string" && !(value instanceof Date)) {
+    return { provided: true, valid: false, value: null, error: `Invalid ${label}` };
+  }
+
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const dateMatch = ISO_DATE_ONLY_REGEX.exec(trimmed);
+    if (dateMatch) {
+      const year = Number(dateMatch[1]);
+      const month = Number(dateMatch[2]);
+      const day = Number(dateMatch[3]);
+      const utcDate = new Date(Date.UTC(year, month - 1, day));
+      if (
+        utcDate.getUTCFullYear() !== year ||
+        utcDate.getUTCMonth() !== month - 1 ||
+        utcDate.getUTCDate() !== day
+      ) {
+        return { provided: true, valid: false, value: null, error: `Invalid ${label}` };
+      }
+      return { provided: true, valid: true, value: utcDate };
+    }
   }
 
   const parsed = new Date(value);
@@ -133,9 +158,11 @@ export const attachProjectMetrics = async (projects, userId) => {
   );
 
   return projects.map((project) => {
-    const id = project._id.toString();
+    const plain =
+      typeof project.toObject === "function" ? project.toObject() : project;
+    const id = plain._id.toString();
     return {
-      ...project.toObject(),
+      ...plain,
       taskStats: taskMap.get(id) || { total: 0, completed: 0 },
       openIssuesCount: issueMap.get(id) || 0,
     };
@@ -151,4 +178,82 @@ export const buildSearchFilter = (search, fields) => {
   }
   const regex = new RegExp(escapeRegex(search.trim()), "i");
   return fields.map((field) => ({ [field]: regex }));
+};
+
+/**
+ * Parses and validates pagination & sorting query parameters with strict allowlists.
+ */
+export const parsePaginationAndSort = (
+  query,
+  {
+    allowedSortFields = ["createdAt"],
+    defaultSortField = "createdAt",
+    defaultLimit = 10,
+    maxLimit = 100,
+  } = {}
+) => {
+  let page = 1;
+  if (query.page !== undefined && query.page !== "") {
+    const parsedPage = Number(query.page);
+    if (!Number.isInteger(parsedPage) || parsedPage < 1) {
+      return { error: "Page must be a positive integer" };
+    }
+    page = parsedPage;
+  }
+
+  let limit = defaultLimit;
+  if (query.limit !== undefined && query.limit !== "") {
+    const parsedLimit = Number(query.limit);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+      return { error: "Limit must be a positive integer" };
+    }
+    limit = Math.min(parsedLimit, maxLimit);
+  }
+
+  let sortBy = defaultSortField;
+  if (query.sortBy !== undefined && query.sortBy !== "") {
+    if (
+      typeof query.sortBy !== "string" ||
+      !allowedSortFields.includes(query.sortBy)
+    ) {
+      return { error: "Invalid sort field" };
+    }
+    sortBy = query.sortBy;
+  }
+
+  let sortOrder = "desc";
+  if (query.sortOrder !== undefined && query.sortOrder !== "") {
+    const normalizedOrder = String(query.sortOrder).toLowerCase();
+    if (normalizedOrder !== "asc" && normalizedOrder !== "desc") {
+      return { error: "Sort order must be asc or desc" };
+    }
+    sortOrder = normalizedOrder;
+  }
+
+  const direction = sortOrder === "asc" ? 1 : -1;
+  const sort =
+    sortBy === "_id"
+      ? { _id: direction }
+      : { [sortBy]: direction, _id: direction };
+
+  return {
+    page,
+    limit,
+    skip: (page - 1) * limit,
+    sortBy,
+    sortOrder,
+    sort,
+  };
+};
+
+export const buildPaginationMeta = (total, page, limit) => {
+  const totalPages = Math.ceil(total / limit);
+  return {
+    page,
+    limit,
+    total,
+    totalPages,
+    hasNextPage: page < totalPages,
+    hasPrevPage: totalPages > 0 && page > 1,
+  };
 };

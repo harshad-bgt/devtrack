@@ -22,7 +22,6 @@ const issueSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "Project",
       required: true,
-      index: true,
     },
     severity: {
       type: String,
@@ -38,13 +37,17 @@ const issueSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
-      index: true,
     },
   },
   {
     timestamps: true,
   }
 );
+
+issueSchema.index({ user: 1, createdAt: -1 });
+issueSchema.index({ user: 1, project: 1, status: 1, createdAt: -1 });
+issueSchema.index({ user: 1, status: 1, severity: 1, createdAt: -1 });
+issueSchema.index({ user: 1, severity: 1, createdAt: -1 });
 
 const Issue = mongoose.model("Issue", issueSchema);
 

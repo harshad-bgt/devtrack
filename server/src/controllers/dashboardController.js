@@ -30,15 +30,23 @@ export const getDashboardStats = async (req, res) => {
         { $match: { user: userId } },
         { $group: { _id: "$status", count: { $sum: 1 } } },
       ]),
-      Project.find({ user: userId }).sort({ createdAt: -1 }).limit(5),
+      Project.find({ user: userId })
+        .select("name status priority deadline createdAt")
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(5)
+        .lean(),
       Task.find({ user: userId })
+        .select("title project status priority dueDate createdAt")
         .populate("project", "name")
-        .sort({ createdAt: -1 })
-        .limit(5),
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(5)
+        .lean(),
       Issue.find({ user: userId })
+        .select("title project status severity createdAt")
         .populate("project", "name")
-        .sort({ createdAt: -1 })
-        .limit(5),
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(5)
+        .lean(),
     ]);
 
     const toMap = (rows) =>

@@ -3,12 +3,22 @@ import Issue, {
   ISSUE_STATUSES,
 } from "../models/Issue.js";
 import {
+  buildPaginationMeta,
   buildSearchFilter,
   isValidObjectId,
+  parsePaginationAndSort,
   validateEnumField,
   validateTextField,
   verifyOwnedProject,
 } from "../utils/validators.js";
+
+const ISSUE_SORT_FIELDS = [
+  "createdAt",
+  "updatedAt",
+  "title",
+  "severity",
+  "status",
+];
 
 // @desc    Get all issues for the logged-in user
 // @route   GET /api/issues
@@ -18,7 +28,7 @@ export const getIssues = async (req, res) => {
     const { project, severity, status, search } = req.query;
     const query = { user: req.user._id };
 
-    if (project) {
+    if (project !== undefined && project !== "") {
       if (!isValidObjectId(project)) {
         return res.status(400).json({
           success: false,
@@ -28,12 +38,34 @@ export const getIssues = async (req, res) => {
       query.project = project;
     }
 
-    if (severity && ISSUE_SEVERITIES.includes(severity)) {
+    if (severity !== undefined && severity !== "") {
+      if (!ISSUE_SEVERITIES.includes(severity)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid issue severity filter",
+        });
+      }
       query.severity = severity;
     }
 
-    if (status && ISSUE_STATUSES.includes(status)) {
+    if (status !== undefined && status !== "") {
+      if (!ISSUE_STATUSES.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid issue status filter",
+        });
+      }
       query.status = status;
+    }
+
+    const pagination = parsePaginationAndSort(req.query, {
+      allowedSortFields: ISSUE_SORT_FIELDS,
+    });
+    if (pagination.error) {
+      return res.status(400).json({
+        success: false,
+        message: pagination.error,
+      });
     }
 
     const searchConditions = buildSearchFilter(search, ["title", "description"]);
@@ -41,14 +73,26 @@ export const getIssues = async (req, res) => {
       query.$or = searchConditions;
     }
 
-    const issues = await Issue.find(query)
-      .populate("project", "name status priority")
-      .sort({ createdAt: -1 });
+    const [total, issues] = await Promise.all([
+      Issue.countDocuments(query),
+      Issue.find(query)
+        .select("-__v")
+        .populate("project", "name status priority")
+        .sort(pagination.sort)
+        .skip(pagination.skip)
+        .limit(pagination.limit)
+        .lean(),
+    ]);
 
     return res.status(200).json({
       success: true,
       count: issues.length,
       issues,
+      pagination: buildPaginationMeta(
+        total,
+        pagination.page,
+        pagination.limit
+      ),
     });
   } catch (error) {
     console.error("Get issues error:", error.message);
@@ -73,10 +117,10 @@ export const getIssueById = async (req, res) => {
       });
     }
 
-    const issue = await Issue.findOne({ _id: id, user: req.user._id }).populate(
-      "project",
-      "name status priority"
-    );
+    const issue = await Issue.findOne({ _id: id, user: req.user._id })
+      .select("-__v")
+      .populate("project", "name status priority")
+      .lean();
 
     if (!issue) {
       return res.status(404).json({

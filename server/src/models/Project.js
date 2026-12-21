@@ -40,13 +40,17 @@ const projectSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
-      index: true,
     },
   },
   {
     timestamps: true,
   }
 );
+
+projectSchema.index({ user: 1, createdAt: -1 });
+projectSchema.index({ user: 1, status: 1, createdAt: -1 });
+projectSchema.index({ user: 1, priority: 1, createdAt: -1 });
+projectSchema.index({ user: 1, status: 1, priority: 1, createdAt: -1 });
 
 const Project = mongoose.model("Project", projectSchema);
 
