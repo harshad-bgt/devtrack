@@ -11,27 +11,27 @@ DevTrack is structured as a decoupled three-tier MERN application:
 Diagram (mermaid):
   flowchart LR
       Browser["User Browser"] --> Client["Frontend Tier: React 19 + Vite 8 + Tailwind CSS v4 (client/)"]
-      Client -->|"HTTP / JSON + Authorization: Bearer JWT"| Server["Backend Tier: Node.js + Express 5 REST API (server/)"]
+      Client -->|"HTTP / JSON + HttpOnly Cookie + X-CSRF-Token"| Server["Backend Tier: Node.js + Express 5 REST API (server/)"]
       Server -->|"Mongoose 9 ODM (TLS)"| DB[("Database Tier: MongoDB Atlas")]
 
 +--------------------------+-------------+--------------------------+------------------------------------------+
 | Tier                     | Directory   | Key Technologies         | Core Responsibilities                    |
 +--------------------------+-------------+--------------------------+------------------------------------------+
 | Presentation (Frontend)  | client/     | React 19, Vite 8,        | Renders SPA routes, manages client auth  |
-|                          |             | Tailwind CSS v4, React   | state and JWT persistence, handles       |
-|                          |             | Router v7, Axios,        | modals/filters/inline updates, and       |
-|                          |             | Lucide React             | enforces guest/protected navigation      |
-|                          |             |                          | guards.                                  |
+|                          |             | Tailwind CSS v4, React   | state via HttpOnly cookies, handles      |
+|                          |             | Router v7, Axios,        | CSRF headers, pagination/sorting,        |
+|                          |             | Lucide React, Vitest     | modals/alerts, and route guards.         |
 +--------------------------+-------------+--------------------------+------------------------------------------+
-| Application (Backend)    | server/     | Node.js, Express 5,      | Exposes RESTful JSON endpoints,          |
-|                          |             | jsonwebtoken, bcryptjs,  | validates inputs, enforces               |
-|                          |             | helmet, cors,            | authentication and per-user data         |
-|                          |             | express-rate-limit,      | ownership, hashes passwords, and runs    |
-|                          |             | morgan                   | MongoDB aggregations.                    |
+| Application (Backend)    | server/     | Node.js, Express 5,      | Exposes RESTful JSON endpoints with      |
+|                          |             | jsonwebtoken, bcryptjs,  | pagination, cookie/CSRF auth, operator   |
+|                          |             | helmet, cors,            | sanitization, rate limiting, per-user    |
+|                          |             | express-rate-limit,      | ownership checks, and MongoDB            |
+|                          |             | morgan                   | aggregations.                            |
 +--------------------------+-------------+--------------------------+------------------------------------------+
 | Data (Database)          | MongoDB     | MongoDB + Mongoose 9     | Stores users, projects, tasks, and       |
 |                          | Atlas       |                          | issues documents with schema             |
-|                          |             |                          | constraints, references, and indexes.    |
+|                          |             |                          | constraints, references, and compound    |
+|                          |             |                          | indexes.                                 |
 +--------------------------+-------------+--------------------------+------------------------------------------+
 
 2. Frontend, Backend & Database Responsibilities
@@ -39,71 +39,73 @@ Diagram (mermaid):
 
 Frontend (client/src/)
 ~~~~~~~~~~~~~~~~~~~~~~
-- API Client (client/src/api/axios.js -> ../client/src/api/axios.js): Configures an Axios instance targeting import.meta.env.VITE_API_URL || "http://localhost:5000/api". Attaches Authorization: Bearer <token> from localStorage (devtrack_token) on outgoing requests, and listens for 401 responses (excluding /auth/login, /auth/register, and /auth/password) to clear stale tokens and emit "devtrack:unauthorized".
-- Auth State (client/src/context/AuthContext.jsx -> ../client/src/context/AuthContext.jsx): Restores the user session on initial page load via GET /api/auth/me, handles "devtrack:unauthorized" events, and exposes login, register, logout, updateProfile, and changePassword.
-- Routing & Guards (client/src/App.jsx -> ../client/src/App.jsx): Wraps /login and /register in GuestRoute (../client/src/components/GuestRoute.jsx), and wraps /dashboard, /projects, /projects/:id, /tasks, /issues, and /profile inside ProtectedRoute (../client/src/components/ProtectedRoute.jsx) and Layout (../client/src/components/Layout.jsx).
-- Pages & Reusable UI: Uses keyed form subcomponents inside ProjectFormModal (../client/src/components/ProjectFormModal.jsx), TaskFormModal (../client/src/components/TaskFormModal.jsx), and IssueFormModal (../client/src/components/IssueFormModal.jsx) so form state initializes cleanly whenever a modal opens without useEffect state synchronization.
+- API Client (client/src/api/axios.js -> ../client/src/api/axios.js): Configures an Axios instance with withCredentials: true targeting import.meta.env.VITE_API_URL || "http://localhost:5000/api". Automatically attaches X-CSRF-Token from the devtrack_csrf cookie (or /api/auth/csrf-token fallback) on POST/PUT/PATCH/DELETE requests, retries once on CSRF expiration, and emits "devtrack:unauthorized" on unexpected 401 responses.
+- Resource API Services (client/src/api/resources.js -> ../client/src/api/resources.js): Separates dashboard, project, task, and issue HTTP transport calls (including AbortSignal cancellation support) from React presentation components.
+- Auth State (client/src/context/AuthContext.jsx -> ../client/src/context/AuthContext.jsx): Restores user sessions on load via GET /api/auth/me (clearing any legacy localStorage token if present), exposes sessionMessage on expiration, and provides login, register, logout, updateProfile, and changePassword.
+- Routing, Guards & Shared UI (client/src/App.jsx -> ../client/src/App.jsx): Wraps /login and /register in GuestRoute (../client/src/components/GuestRoute.jsx), and wraps private pages inside ProtectedRoute (../client/src/components/ProtectedRoute.jsx) and Layout (../client/src/components/Layout.jsx). Shared components include AlertBanner, LoadingSpinner, Pagination, ConfirmModal, and Modal (with focus restoration).
 
 Backend (server/src/)
 ~~~~~~~~~~~~~~~~~~~~~
-- App vs. Server Separation:
-  - server/src/app.js (../server/src/app.js) builds and exports the Express application (security middleware, CORS, JSON body parsing, route mounting, 404 handler, and global error handler) without binding a TCP port.
-  - server/src/server.js (../server/src/server.js) loads .env, validates that MONGODB_URI and JWT_SECRET are configured, connects to MongoDB via connectDB (../server/src/config/db.js), and starts listening on process.env.PORT || 5000.
-  - Separating app.js from server.js allows server/tests/api.test.js (../server/tests/api.test.js) to bind the Express app on an ephemeral port (app.listen(0)) against an isolated test database without colliding with a running dev server.
-- Routes & Controllers: Thin route files map endpoints to controller functions in server/src/controllers/, which share common validation, regex escaping, ownership lookup, and project metric aggregation helpers in server/src/utils/validators.js (../server/src/utils/validators.js).
+- App Factory vs. Server Startup:
+  - server/src/app.js (../server/src/app.js) exports createApp({ authRateLimitMax, passwordRateLimitMax, apiRateLimitMax }) and a default app instance without binding a TCP port.
+  - server/src/server.js (../server/src/server.js) loads .env, validates MONGODB_URI and JWT_SECRET (enforcing 32+ characters in production), connects via connectDB (../server/src/config/db.js), and listens on process.env.PORT || 5000.
+  - Separating createApp from server.js allows server/tests/api.test.js (../server/tests/api.test.js) to test both full API workflows and isolated 429 rate-limit thresholds on ephemeral ports.
+- Routes, Middleware & Controllers: Modular routes in server/src/routes/ delegate to controllers sharing validation, date checking, pagination/sort parsing, regex escaping, ownership verification, and metric aggregations in server/src/utils/validators.js (../server/src/utils/validators.js), alongside cookie helpers in server/src/utils/cookies.js (../server/src/utils/cookies.js).
 
 3. Request-Response Lifecycle & Middleware Flow
 --------------------------------------------------------------------------------
 
-Every HTTP request passes through the Express pipeline in the exact order registered in server/src/app.js and route modules:
+Every HTTP request passes through the Express pipeline in the exact order registered in server/src/app.js:
 
 Diagram (mermaid):
   sequenceDiagram
       participant U as React Client (Axios)
-      participant M as Express Global Middleware
-      participant R as Route Middleware (authLimiter / protect)
+      participant M as Security & Parse Middleware
+      participant G as Rate Limit & CSRF Guard
+      participant A as Route Guard (protect / authLimiter)
       participant C as Controller & Validators
       participant DB as MongoDB Atlas
 
-      U->>M: Request + Authorization: Bearer JWT
-      M->>M: helmet() -> cors() -> express.json(10kb) -> morgan()
-      M->>R: Match /api/* route
+      U->>M: Request + HttpOnly Cookie + X-CSRF-Token
+      M->>M: trust proxy -> helmet -> cors -> json(10kb) -> rejectMongoOperators -> morgan
+      M->>G: Match /api/*
+      G->>G: apiLimiter -> csrfProtect (Origin + Double-Submit Cookie)
       alt /api/auth/register or /api/auth/login
-          R->>R: authLimiter (25 req / 15 min)
+          G->>A: authLimiter (25 req / 15 min)
       else Private Resource Route
-          R->>DB: protect(): verify JWT -> User.findById(userId) -> check tokenVersion
-          DB-->>R: User document attached to req.user
+          G->>A: protect(): extract cookie/Bearer -> verify JWT -> check user & tokenVersion
+          A-->>C: req.user attached
       end
-      R->>C: Invoke controller handler
-      C->>C: Validate body / params / ObjectIds
+      C->>C: Validate body / params / ObjectIds / pagination
       C->>DB: Scoped query { user: req.user._id, ... }
       DB-->>C: Query / aggregation result
       C-->>U: JSON { success: true/false, ... }
 
 Middleware Execution Order in app.js
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-1. helmet() — sets standard security HTTP response headers.
-2. cors({ origin: process.env.CLIENT_URL || "http://localhost:5173", credentials: true }) — restricts cross-origin browser requests to the configured frontend origin.
-3. express.json({ limit: "10kb" }) — parses JSON bodies and rejects oversized payloads.
-4. morgan("dev") wrapper — logs HTTP requests in non-test environments (process.env.NODE_ENV !== "test").
-5. Mounted route routers: /api/auth, /api/projects, /api/tasks, /api/issues, /api/dashboard.
-6. Unmatched route handler (404 JSON).
-7. Global error-handling middleware — normalizes malformed JSON (SyntaxError), Mongoose ValidationError, and Mongoose CastError into 400 responses, and hides internal details ("Internal server error") for unexpected 500 errors.
+1. trust proxy configuration (defaults to 1 in production, configurable via TRUST_PROXY).
+2. helmet() — applies standard security HTTP headers.
+3. cors({ origin, credentials: true, methods, allowedHeaders }) — validates origin against comma-separated CLIENT_URL origins while allowing requests with no Origin header.
+4. express.json({ limit: "10kb" }) — parses JSON bodies and caps payload size.
+5. rejectMongoOperators (../server/src/middleware/sanitizeMiddleware.js) — rejects $ / . / prototype-pollution keys across req.body, req.query, and req.params without mutating Express 5 read-only getters.
+6. morgan("dev") wrapper — suppressed in NODE_ENV === "test".
+7. apiLimiter (300 requests / 15 minutes on /api, skipping /api/health and /api/auth/csrf-token).
+8. csrfProtect (../server/src/middleware/csrfMiddleware.js) — enforces allowed Origin and timing-safe X-CSRF-Token vs devtrack_csrf comparison on state-changing requests (exempting explicit Bearer-only non-cookie requests).
+9. Mounted route routers: /api/auth, /api/projects, /api/tasks, /api/issues, /api/dashboard.
+10. Unmatched route handler (404 JSON) and global error handler (normalizes SyntaxError, ValidationError, and CastError to 400; masks internal 500 errors).
 
 4. Authentication & JWT Verification Architecture
 --------------------------------------------------------------------------------
 
-1. Token Issuance (server/src/utils/generateToken.js -> ../server/src/utils/generateToken.js):
-   - Signs payload { userId, tokenVersion } using process.env.JWT_SECRET with { expiresIn: "7d" }.
+1. Token Issuance (server/src/utils/generateToken.js -> ../server/src/utils/generateToken.js, server/src/utils/cookies.js):
+   - Signs { userId, tokenVersion } with process.env.JWT_SECRET ({ expiresIn: "7d" }).
+   - Sets JWT strictly inside the HttpOnly cookie devtrack_token (omit raw JWT from JSON payloads) and issues a matching CSRF cookie devtrack_csrf.
 2. Middleware Verification (server/src/middleware/authMiddleware.js -> ../server/src/middleware/authMiddleware.js):
-   - Extracts the token from Authorization: Bearer <token>.
-   - Verifies signature and expiration using jwt.verify(token, process.env.JWT_SECRET).
-   - Queries User.findById(decoded.userId).select("-password").
-   - Compares (decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0). If they differ, returns 401 Session expired. Please log in again.
-   - Attaches the user document to req.user and calls next().
+   - Extracts JWT via extractAuthToken(req) (checks devtrack_token cookie first, then optional Authorization: Bearer header).
+   - Verifies JWT signature & expiry, validates decoded.userId ObjectId format, queries User.findById(decoded.userId).select("-password"), and enforces (decoded.tokenVersion ?? 0) === (user.tokenVersion ?? 0).
 3. Token Invalidation:
-   - Logout (POST /api/auth/logout): Verifies the optional Bearer token if present and increments user.tokenVersion in MongoDB, then the frontend clears devtrack_token from localStorage.
-   - Password Change (PUT /api/auth/password): Verifies currentPassword, hashes newPassword, increments user.tokenVersion, saves the user, and returns a newly signed JWT so the active session continues while prior tokens are rejected.
+   - Logout (POST /api/auth/logout): Increments user.tokenVersion in MongoDB when a valid token is present and clears devtrack_token and devtrack_csrf cookies.
+   - Password Change (PUT /api/auth/password): Validates currentPassword, rejects reuse of currentPassword, hashes newPassword, increments user.tokenVersion, and rotates both HttpOnly auth cookie and CSRF cookie.
 
 5. Data Ownership, Relationships & Cascade Behaviour
 --------------------------------------------------------------------------------
@@ -115,19 +117,19 @@ Diagram (mermaid):
       User -->|"user: ObjectId (1:N)"| Issue["Issue (_id, project, user)"]
       Project -->|"project: ObjectId (1:N)"| Task
       Project -->|"project: ObjectId (1:N)"| Issue
-      Project -.->|"DELETE /api/projects/:id -> Task.deleteMany & Issue.deleteMany"| Task
-      Project -.->|"DELETE /api/projects/:id -> Task.deleteMany & Issue.deleteMany"| Issue
+      Project -.->|"DELETE /api/projects/:id -> transaction cascade delete"| Task
+      Project -.->|"DELETE /api/projects/:id -> transaction cascade delete"| Issue
 
-- Strict Per-User Isolation: Every private project, task, and issue route (projectRoutes.js, taskRoutes.js, issueRoutes.js) applies router.use(protect). All database queries filter directly on { _id: id, user: req.user._id } (or { user: req.user._id } for lists). If another user's resource ID is requested, MongoDB returns null and the API returns 404.
-- Cross-Reference Ownership (verifyOwnedProject): Before creating or updating a task or issue with a project ID, verifyOwnedProject(project, req.user._id) verifies both that project is a valid ObjectId and that { _id: projectId, user: req.user._id } exists in projects.
-- Cascade Cleanup: Deleting a project via DELETE /api/projects/:id executes Project.findOneAndDelete({ _id: id, user: req.user._id }) followed by Promise.all([Task.deleteMany(...), Issue.deleteMany(...)]) so no orphaned tasks or issues remain.
+- Strict Per-User Isolation: Every private resource query scopes on { _id: id, user: req.user._id } (or { user: req.user._id } for lists). Non-owned valid IDs return 404 uniformly.
+- Cross-Reference Ownership (verifyOwnedProject): Task and issue creations or project reassignments confirm both ObjectId validity and project ownership.
+- Transactional Cascade Cleanup: deleteProject uses mongoose.startSession() and session.withTransaction(...) to delete the project alongside child tasks and issues atomically on MongoDB replica sets (falling back cleanly to sequential deletes on standalone MongoDB instances).
 
 6. Dashboard Aggregation Workflow
 --------------------------------------------------------------------------------
 
-getDashboardStats (../server/src/controllers/dashboardController.js) computes live metrics on every GET /api/dashboard request using parallel database queries scoped to req.user._id:
+getDashboardStats (../server/src/controllers/dashboardController.js) executes six parallel user-scoped database operations on GET /api/dashboard:
 
-1. Three MongoDB aggregate pipelines ($match by user -> $group by $status) compute exact counts for Projects (Planning, Active, Completed), Tasks (Todo, In Progress, Done), and Issues (Open, In Progress, Resolved).
-2. Three .find({ user: userId }).sort({ createdAt: -1 }).limit(5) queries load recentProjectsRaw, recentTasks (with populated project name), and recentIssues (with populated project name).
-3. attachProjectMetrics (../server/src/utils/validators.js) runs two batched $group aggregations over the recent project IDs to attach taskStats: { total, completed } and openIssuesCount without N+1 queries.
-4. completionRate is computed on the server as totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0.
+1. Three MongoDB aggregate pipelines ($match by user -> $group by $status) compute project, task, and issue counts.
+2. Three lean projected queries (.select(...).sort({ createdAt: -1, _id: -1 }).limit(5).lean()) load recentProjectsRaw, recentTasks, and recentIssues without unnecessary description fields or Mongoose hydration overhead.
+3. attachProjectMetrics (../server/src/utils/validators.js) runs two batched $group aggregations across recent project IDs to compute taskStats and openIssuesCount without N+1 queries.
+4. completionRate is computed server-side from actual MongoDB counts.

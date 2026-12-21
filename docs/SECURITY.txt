@@ -1,84 +1,81 @@
 DevTrack Security Overview
 ================================================================================
 
-This document outlines the security controls actually implemented in the DevTrack codebase, along with known limitations and potential future hardening steps.
+This document outlines the security controls implemented across the DevTrack backend and frontend, along with remaining operational considerations.
 
 1. Implemented Security Controls
 --------------------------------------------------------------------------------
 
-Password Hashing (../server/src/controllers/authController.js, ../server/src/models/User.js)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- Passwords are never stored in plaintext; registration and password updates hash passwords with bcryptjs using a salt work factor of 12 (bcrypt.hash(password, 12)).
-- Login and password-change verification use bcrypt.compare.
-- UserSchema sets password: { select: false }, ensuring password hashes are excluded from Mongoose queries by default and omitted from registration, login, /me, and profile responses.
+HttpOnly Cookie Authentication & Session Security (../server/src/utils/cookies.js, ../server/src/middleware/authMiddleware.js, ../client/src/api/axios.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- JWTs are issued strictly inside the HttpOnly cookie devtrack_token (7d expiry) and omitted from JSON login, registration, and password-change responses so browser JavaScript cannot access or exfiltrate the token via localStorage or document.cookie.
+- Cookie security flags:
+  - httpOnly: true on devtrack_token.
+  - sameSite: configurable via COOKIE_SAME_SITE (defaults to "lax"; enforces secure: true automatically when "none" is chosen).
+  - secure: defaults to true in NODE_ENV=production (overridable via COOKIE_SECURE).
+- Client authentication persistence uses GET /api/auth/me with withCredentials: true; Axios removes any legacy localStorage devtrack_token entries on startup and emits "devtrack:unauthorized" on unexpected 401 responses.
+- protect (../server/src/middleware/authMiddleware.js) extracts the token from the HttpOnly cookie (or explicit Authorization: Bearer fallback for non-browser API clients), verifies signature/expiry via jwt.verify, validates decoded.userId ObjectId format, checks user existence, and compares (decoded.tokenVersion ?? 0) === (user.tokenVersion ?? 0).
 
-JWT Authentication & Expiration (../server/src/utils/generateToken.js, ../server/src/middleware/authMiddleware.js)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- JWTs are signed with process.env.JWT_SECRET and expire after 7d.
-- protect (../server/src/middleware/authMiddleware.js) parses Authorization: Bearer <token>, verifies signature and expiration via jwt.verify, checks that JWT_SECRET is configured, and confirms the user still exists in MongoDB.
-- Expired or malformed tokens (TokenExpiredError, JsonWebTokenError) return 401 Invalid or expired token.
+CSRF Protection (../server/src/middleware/csrfMiddleware.js, ../client/src/api/axios.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- State-changing requests (POST, PUT, PATCH, DELETE) authenticated via cookies (and public auth mutations /register, /login, /logout) pass through csrfProtect:
+  - Validates the Origin header (when present) against allowed origins in CLIENT_URL.
+  - Compares the devtrack_csrf cookie against the X-CSRF-Token request header using constant-time crypto.timingSafeEqual.
+  - Returns HTTP 403 on missing, mismatched, or unauthorized cross-origin mutations.
+- Axios automatically fetches GET /api/auth/csrf-token when needed, attaches X-CSRF-Token on mutating requests, and retries once transparently if a CSRF token expires mid-session.
 
-Token Versioning, Logout Invalidation & Password-Change Invalidation
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- Each user record carries tokenVersion (Number, default 0), which is embedded in every issued JWT payload ({ userId, tokenVersion }).
-- protect compares (decoded.tokenVersion ?? 0) !== (user.tokenVersion ?? 0) and rejects stale tokens with 401 Session expired. Please log in again.
-- Logout (POST /api/auth/logout): When called with a valid Bearer token matching the user's current tokenVersion, logoutUser increments user.tokenVersion in MongoDB, invalidating that token server-side even before its 7d expiry. On the client, AuthContext (../client/src/context/AuthContext.jsx) always clears devtrack_token from localStorage in a finally block.
-- Password Change (PUT /api/auth/password): Increments user.tokenVersion after saving the new password hash (invalidating previously issued tokens) and returns a newly signed JWT for the active session.
+Token Versioning, Logout Invalidation & Password-Change Invalidation (../server/src/controllers/authController.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Each user stores tokenVersion (default 0), embedded in every JWT payload.
+- Logout (POST /api/auth/logout): Increments user.tokenVersion in MongoDB when a valid token is supplied and clears both devtrack_token and devtrack_csrf cookies.
+- Password Change (PUT /api/auth/password): Validates currentPassword, rejects reusing currentPassword, hashes the new password (bcryptjs cost 12), increments user.tokenVersion (revoking all previously issued tokens), and issues rotated auth and CSRF cookies for the active session.
 
-Authentication Rate Limiting (../server/src/routes/authRoutes.js)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- Uses express-rate-limit (authLimiter) on POST /api/auth/register and POST /api/auth/login:
-  - windowMs: 15 * 60 * 1000 (15 minutes)
-  - limit: 25 requests per window
-  - standardHeaders: "draft-8", legacyHeaders: false
-  - Responds with HTTP 429 and { success: false, message: "Too many authentication attempts. Please try again later." }.
+Password Hashing & Suppression (../server/src/controllers/authController.js, ../server/src/models/User.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- Passwords are hashed using bcryptjs with work factor 12 (BCRYPT_SALT_ROUNDS = 12).
+- UserSchema configures password: { select: false }, excluding password hashes by default and stripping sensitive properties via formatUser.
 
-Input Validation & Query Safety (../server/src/utils/validators.js)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- Rejects non-string or oversized inputs and enforces min/max lengths and allowed enum values across auth, projects, tasks, and issues.
-- Validates MongoDB identifiers with mongoose.Types.ObjectId.isValid before querying (400 on invalid IDs).
-- Escapes user search strings using escapeRegex before constructing RegExp filters so special regex characters cannot throw runtime regex errors.
-- Caps JSON request body size at 10kb via express.json({ limit: "10kb" }).
+Layered Rate Limiting (../server/src/app.js, ../server/src/routes/authRoutes.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- authLimiter: 25 requests per 15 minutes per IP on POST /api/auth/register and POST /api/auth/login.
+- passwordLimiter: 10 requests per 15 minutes per IP on PUT /api/auth/password.
+- apiLimiter: 300 requests per 15 minutes per IP on /api/* (excluding /api/health and /api/auth/csrf-token).
+- All limiters return draft-8 rate-limit headers and clean JSON 429 messages without internal details.
+- trust proxy defaults to 1 in production (configurable via TRUST_PROXY) so reverse proxies report real client IPs accurately.
 
-Object Ownership & Authorization Checks
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- Every endpoint under /api/projects, /api/tasks, /api/issues, /api/dashboard, and private /api/auth/* routes is protected by protect.
-- All queries include user: req.user._id directly in the MongoDB query filter, returning 404 when a document belongs to another user or does not exist.
-- Creating or updating a task or issue runs verifyOwnedProject to verify that the referenced project belongs to req.user._id.
+Input Sanitization, Validation & Query Safety (../server/src/middleware/sanitizeMiddleware.js, ../server/src/utils/validators.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- rejectMongoOperators recursively rejects object keys starting with $, containing ., or matching prototype-pollution keys (__proto__, constructor, prototype) across req.body, req.query, and req.params without mutating Express 5 read-only descriptors.
+- Validators enforce string types, trimmed min/max lengths, strict enum filters/fields, strict YYYY-MM-DD calendar date validation, allowlisted sort fields, bounded pagination limits (max 100), ObjectId validation, and escapeRegex before constructing RegExp filters.
+- JSON body size is limited to 10kb via express.json({ limit: "10kb" }).
 
-HTTP Headers & CORS (../server/src/app.js)
+Object Ownership & Transactional Integrity
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- helmet() applies standard HTTP security headers (such as X-Content-Type-Options, X-Frame-Options, and removing X-Powered-By).
-- cors restricts browser origins to process.env.CLIENT_URL || "http://localhost:5173" with credentials: true.
+- Every protected resource query filters directly on user: req.user._id and returns 404 uniformly on non-owned IDs.
+- verifyOwnedProject enforces target project ownership on task and issue creations and reassignments.
+- deleteProject executes inside a Mongoose transaction (with standalone fallback) to prevent orphaned child records.
 
-Error Handling & Environment Protection
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-- server/src/server.js (../server/src/server.js) exits immediately on startup if MONGODB_URI or JWT_SECRET is missing.
-- The global error middleware in app.js converts SyntaxError (malformed JSON), ValidationError, and CastError into 400 responses, and returns a generic "Internal server error" for 500 errors so stack traces and database details are never sent to clients.
-- .gitignore (../.gitignore) excludes .env, .env.* (while keeping !.env.example), node_modules/, dist/, logs, and temp files. Both server/.env.example (../server/.env.example) and client/.env.example (../client/.env.example) store placeholder values only.
+HTTP Headers, CORS & Secret Hygiene (../server/src/app.js, ../server/src/server.js)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+- helmet() applies HTTP security headers; cors enforces strict origin checks against CLIENT_URL with credentials: true.
+- server.js fails startup if MONGODB_URI or JWT_SECRET is missing, and enforces JWT_SECRET length >= 32 in production.
+- Global error middleware maps SyntaxError, ValidationError, and CastError to 400 and returns generic "Internal server error" on 500 errors.
+- .gitignore excludes .env, .env.* (preserving .env.example), node_modules/, dist/, .vite/, logs, and coverage/.
 
-2. Security Limitations & Future Improvements
+2. Remaining Operational & Security Considerations
 --------------------------------------------------------------------------------
 
 +----------------------+---------------------------------------------+---------------------------------------------+
 | Area                 | Current State / Limitation                  | Recommended Future Improvement              |
 +----------------------+---------------------------------------------+---------------------------------------------+
-| Client Token Storage | JWT is stored in localStorage               | Move tokens into HttpOnly, Secure, SameSite |
-|                      | (devtrack_token) for straightforward SPA    | cookies with CSRF protection.               |
-|                      | integration. Any XSS vulnerability could    |                                             |
-|                      | read localStorage.                          |                                             |
-+----------------------+---------------------------------------------+---------------------------------------------+
 | Session Scope        | tokenVersion is tracked per user rather     | Store per-session/refresh token IDs if      |
-|                      | than per token/device ID, so logging out or | multi-device selective logout is needed.    |
-|                      | changing password invalidates all active    |                                             |
-|                      | tokens for that user.                       |                                             |
+|                      | than per device ID, so logout or password   | selective single-device logout is required. |
+|                      | change invalidates all active user tokens.  |                                             |
 +----------------------+---------------------------------------------+---------------------------------------------+
-| Rate-Limit Store     | express-rate-limit uses the default         | Use a shared Redis store if deploying       |
-|                      | in-memory store, which resets on server     | multiple backend replicas.                  |
-|                      | restart and does not share state across     |                                             |
-|                      | multiple server instances.                  |                                             |
+| Rate-Limit Store     | express-rate-limit uses the default         | Attach a shared Redis store (e.g.,          |
+|                      | in-memory store (resets on restart and does | rate-limit-redis) when running multiple     |
+|                      | not coordinate across multiple instances).  | backend instances.                          |
 +----------------------+---------------------------------------------+---------------------------------------------+
 | Account Recovery     | No email verification, password reset flow, | Add signed email verification and password  |
-|                      | or MFA is implemented.                      | reset tokens via a transactional email      |
-|                      |                                             | provider.                                   |
+|                      | or MFA is implemented.                      | reset tokens via an email provider.         |
 +----------------------+---------------------------------------------+---------------------------------------------+
